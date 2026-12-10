@@ -1,18 +1,36 @@
 import { useEffect, useState } from 'react'
+import type { ParsedIifResult } from './iif-parser'
 import { createSeedDatabase } from './seed'
 import type {
+  BankTransaction,
+  GstBasis,
   Invoice,
   JournalEntry,
   JournalLine,
   PosSale,
   PurchaseOrder,
   SimDatabase,
-  StockMovement,
   SupplierBill,
+  TaxCodeId,
 } from './types'
 
-const STORAGE_KEY = 'gbo_phase3_firebase_sim_v1'
-const round2 = (n: number) => Math.round(n * 100) / 100
+const STORAGE_KEY = 'gbo_phase3_firebase_sim_v2'
+
+export const fmtMoney = (cents: number) => {
+  const sign = cents < 0 ? '-' : ''
+  return `${sign}$${(Math.abs(cents) / 100).toFixed(2)}`
+}
+
+export const fmtQty = (milli: number) => {
+  const val = milli / 10000
+  return Number.isInteger(val) ? String(val) : val.toFixed(2).replace(/0$/, '')
+}
+
+/** NZ 10c Swedish rounding: 1-4c down, 5-9c up */
+export const swedishRound10Cents = (cents: number) => {
+  const rem = ((cents % 10) + 10) % 10
+  return rem < 5 ? cents - rem : cents + (10 - rem)
+}
 
 let memoryDb: SimDatabase | null = null
 const listeners = new Set<(db: SimDatabase) => void>()
@@ -23,8 +41,11 @@ function loadDb(): SimDatabase {
     try {
       const raw = window.localStorage.getItem(STORAGE_KEY)
       if (raw) {
-        memoryDb = JSON.parse(raw) as SimDatabase
-        return memoryDb
+        const parsed = JSON.parse(raw) as SimDatabase
+        if (parsed?.meta?.version === 2) {
+          memoryDb = parsed
+          return memoryDb
+        }
       }
     } catch {
       // fall through to seed
@@ -41,7 +62,7 @@ function saveDb(next: SimDatabase) {
     try {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next))
     } catch {
-      // ignore quota errors
+      // ignore quota
     }
   }
   listeners.forEach((fn) => fn(next))
@@ -83,17 +104,14 @@ function postJournal(
     lines: JournalLine[]
   },
 ): JournalEntry {
-  // Enforce double-entry invariant
-  const totalDr = round2(params.lines.reduce((s, l) => s + l.debit, 0))
-  const totalCr = round2(params.lines.reduce((s, l) => s + l.credit, 0))
-  const diff = round2(totalDr - totalCr)
-  const lines = [...params.lines]
-  if (Math.abs(diff) > 0 && Math.abs(diff) <= 0.05) {
-    // Absorb 1-cent rounding drift on first credit/debit line
-    if (diff > 0) lines[lines.length - 1].credit = round2(lines[lines.length - 1].credit + diff)
-    else lines[lines.length - 1].debit = round2(lines[lines.length - 1].debit + Math.abs(diff))
-  } else if (Math.abs(diff) > 0.05) {
-    throw new Error(`Unbalanced journal entry: Dr=${totalDr} Cr=${totalCr}`)
+  const cleanLines = params.lines.filter((l) => l.debitCents > 0 || l.creditCents > 0)
+  const totalDr = cleanLines.reduce((s, l) => s + l.debitCents, 0)
+  const totalCr = cleanLines.reduce((s, l) => s + l.creditCents, 0)
+  if (totalDr !== totalCr) {
+    throw new Error(`Unbalanced journal entry: Dr=${totalDr}c Cr=${totalCr}c`)
+  }
+  if (params.postingDate <= draft.meta.lockedBeforeDate) {
+    throw new Error(`Period locked on or before ${draft.meta.lockedBeforeDate}`)
   }
 
   const seq = draft.meta.nextJeSeq++
@@ -104,16 +122,44 @@ function postJournal(
     sourceType: params.sourceType,
     sourceId: params.sourceId,
     memo: params.memo,
-    lines: lines.filter((l) => l.debit > 0 || l.credit > 0),
+    lines: cleanLines,
     createdAt: new Date().toISOString(),
   }
   draft.journalEntries.unshift(entry)
   return entry
 }
 
+export function setGstBasis(basis: GstBasis): void {
+  updateDb((draft) => {
+    draft.meta.gstBasis = basis
+  })
+}
+
+export function updateTouchMenuButton(buttonId: string, targetItemId: string, label?: string): void {
+  updateDb((draft) => {
+    const btn = draft.menuLayout.buttons.find((b) => b.id === buttonId)
+    const item = draft.items.find((i) => i.id === targetItemId)
+    if (!btn || !item) return
+    btn.targetItemId = item.id
+    btn.label = (label?.trim() || item.name).slice(0, 22)
+  })
+}
+
 export function completePosSale(params: {
-  cart: { itemId: string; qty: number; unitPriceIncGst: number }[]
-  payments: { cash: number; eftpos: number; account: number }
+  cart: {
+    itemId: string
+    qtyMilli: number
+    unitPriceIncGstCents: number
+    discountPct?: number
+    tareGrams?: number
+  }[]
+  payments: {
+    cashTenderedCents: number
+    eftposCents: number
+    voucherCents: number
+    accountCents: number
+  }
+  surchargeCents?: number
   customerId?: string
 }): PosSale {
   let createdSale!: PosSale
@@ -128,77 +174,115 @@ export function completePosSale(params: {
     const receiptNo = `RCPT-${receiptSeq}`
 
     const saleLines: PosSale['lines'] = []
-    const incomeByAccount = new Map<string, number>()
-    let totalIncGst = 0
-    let gstTotal = 0
-    let totalCogs = 0
+    const incomeExByAccount = new Map<string, number>()
+    let totalIncGstCents = 0
+    let gstTotalCents = 0
+    let totalDiscountExCents = 0
+    let totalCogsCents = 0
 
     for (const c of params.cart) {
       const item = draft.items.find((i) => i.id === c.itemId)
       if (!item) continue
-      const lineTotal = round2(c.qty * c.unitPriceIncGst)
-      const rate = item.taxCodeId === 'S' ? 0.15 : 0
-      const lineEx = round2(lineTotal / (1 + rate))
-      const lineGst = round2(lineTotal - lineEx)
-      const lineCost = round2(c.qty * item.avgCost)
 
-      totalIncGst = round2(totalIncGst + lineTotal)
-      gstTotal = round2(gstTotal + lineGst)
-      totalCogs = round2(totalCogs + lineCost)
+      const grossLineCents = Math.round((c.qtyMilli / 10000) * c.unitPriceIncGstCents)
+      const discCents = c.discountPct ? Math.round((grossLineCents * c.discountPct) / 100) : 0
+      const netLineIncCents = grossLineCents - discCents
 
-      incomeByAccount.set(
+      const isTaxable = item.taxCodeId === 'S'
+      const grossExCents = isTaxable ? Math.round((grossLineCents * 100) / 115) : grossLineCents
+      const netExCents = isTaxable ? Math.round((netLineIncCents * 100) / 115) : netLineIncCents
+      const lineGstCents = netLineIncCents - netExCents
+      const discExCents = grossExCents - netExCents
+      const lineCostCents = Math.round((c.qtyMilli / 10000) * (item.avgCostMicro / 100))
+
+      totalIncGstCents += netLineIncCents
+      gstTotalCents += lineGstCents
+      totalDiscountExCents += discExCents
+      totalCogsCents += lineCostCents
+
+      incomeExByAccount.set(
         item.incomeAccountId,
-        round2((incomeByAccount.get(item.incomeAccountId) ?? 0) + lineEx),
+        (incomeExByAccount.get(item.incomeAccountId) ?? 0) + grossExCents,
       )
 
-      item.qoh = round2(item.qoh - c.qty)
+      item.qohMilli -= c.qtyMilli
 
-      const mv: StockMovement = {
+      draft.stockMovements.unshift({
         id: `mv-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         itemId: item.id,
         itemName: item.name,
-        deltaQty: -c.qty,
-        unitCost: item.avgCost,
-        totalCost: -lineCost,
+        deltaMilli: -c.qtyMilli,
+        unitCostMicro: item.avgCostMicro,
+        totalCostCents: -lineCostCents,
         reason: 'sale',
         sourceType: 'pos_sale',
         sourceId: saleId,
         createdAt: nowIso,
-      }
-      draft.stockMovements.unshift(mv)
+      })
 
       saleLines.push({
         itemId: item.id,
         name: item.name,
-        qty: c.qty,
-        unitPriceIncGst: c.unitPriceIncGst,
-        gstAmount: lineGst,
-        lineTotalIncGst: lineTotal,
-        lineCost,
+        qtyMilli: c.qtyMilli,
+        unitPriceIncGstCents: c.unitPriceIncGstCents,
+        discountCents: discCents,
+        tareGrams: c.tareGrams,
+        gstCents: lineGstCents,
+        lineTotalIncGstCents: netLineIncCents,
+        lineCostCents,
         taxCodeId: item.taxCodeId,
       })
     }
 
+    const surchargeCents = params.surchargeCents ?? 0
+    const surchargeExCents = surchargeCents > 0 ? Math.round((surchargeCents * 100) / 115) : 0
+    const surchargeGstCents = surchargeCents - surchargeExCents
+    totalIncGstCents += surchargeCents
+    gstTotalCents += surchargeGstCents
+
+    // Cash applied after non-cash tenders, with NZ 10c Swedish rounding if cash > 0
+    const nonCashCents = params.payments.eftposCents + params.payments.voucherCents + params.payments.accountCents
+    const cashDueUnrounded = Math.max(0, totalIncGstCents - nonCashCents)
+    const cashAppliedCents = cashDueUnrounded > 0 ? swedishRound10Cents(cashDueUnrounded) : 0
+    const roundingCents = cashAppliedCents - cashDueUnrounded // + means customer paid extra 1-5c, - means rounded down 1-4c
+
     const jeLines: JournalLine[] = []
-    if (params.payments.cash > 0) {
-      jeLines.push({ accountId: 'acc-cash-till', debit: params.payments.cash, credit: 0, memo: `${receiptNo} Cash` })
+    if (cashAppliedCents > 0) {
+      jeLines.push({ accountId: 'acc-cash-till', debitCents: cashAppliedCents, creditCents: 0, memo: `${receiptNo} Cash` })
     }
-    if (params.payments.eftpos > 0) {
-      jeLines.push({ accountId: 'acc-eftpos', debit: params.payments.eftpos, credit: 0, memo: `${receiptNo} EFTPOS` })
+    if (params.payments.eftposCents > 0) {
+      jeLines.push({ accountId: 'acc-eftpos', debitCents: params.payments.eftposCents, creditCents: 0, memo: `${receiptNo} EFTPOS` })
     }
-    if (params.payments.account > 0) {
-      jeLines.push({ accountId: 'acc-ar', debit: params.payments.account, credit: 0, memo: `${receiptNo} On Account` })
+    if (params.payments.voucherCents > 0) {
+      jeLines.push({ accountId: 'acc-vouchers', debitCents: params.payments.voucherCents, creditCents: 0, memo: `${receiptNo} Voucher Redeemed` })
+    }
+    if (params.payments.accountCents > 0) {
+      jeLines.push({ accountId: 'acc-ar', debitCents: params.payments.accountCents, creditCents: 0, memo: `${receiptNo} On Account` })
     }
 
-    for (const [accId, amt] of incomeByAccount.entries()) {
-      jeLines.push({ accountId: accId, debit: 0, credit: amt, taxCodeId: 'S', memo: `${receiptNo} Sales` })
+    if (totalDiscountExCents > 0) {
+      jeLines.push({ accountId: 'acc-discounts', debitCents: totalDiscountExCents, creditCents: 0, taxCodeId: 'S', memo: `${receiptNo} Discount` })
     }
-    if (gstTotal > 0) {
-      jeLines.push({ accountId: 'acc-gst-col', debit: 0, credit: gstTotal, taxCodeId: 'S', memo: `${receiptNo} GST` })
+
+    // Rounding delta: if cashApplied > cashDueUnrounded (+), credit Rounding expense/income
+    if (roundingCents > 0) {
+      jeLines.push({ accountId: 'acc-rounding', debitCents: 0, creditCents: roundingCents, memo: `${receiptNo} NZ 10c Rounding` })
+    } else if (roundingCents < 0) {
+      jeLines.push({ accountId: 'acc-rounding', debitCents: Math.abs(roundingCents), creditCents: 0, memo: `${receiptNo} NZ 10c Rounding` })
     }
-    if (totalCogs > 0) {
-      jeLines.push({ accountId: 'acc-cogs', debit: totalCogs, credit: 0, memo: `${receiptNo} COGS` })
-      jeLines.push({ accountId: 'acc-inv', debit: 0, credit: totalCogs, memo: `${receiptNo} Inventory Relief` })
+
+    for (const [accId, amt] of incomeExByAccount.entries()) {
+      jeLines.push({ accountId: accId, debitCents: 0, creditCents: amt, taxCodeId: 'S', memo: `${receiptNo} Sales` })
+    }
+    if (surchargeExCents > 0) {
+      jeLines.push({ accountId: 'acc-surcharge', debitCents: 0, creditCents: surchargeExCents, taxCodeId: 'S', memo: `${receiptNo} Card Surcharge` })
+    }
+    if (gstTotalCents > 0) {
+      jeLines.push({ accountId: 'acc-gst-col', debitCents: 0, creditCents: gstTotalCents, taxCodeId: 'S', memo: `${receiptNo} GST` })
+    }
+    if (totalCogsCents > 0) {
+      jeLines.push({ accountId: 'acc-cogs', debitCents: totalCogsCents, creditCents: 0, memo: `${receiptNo} COGS` })
+      jeLines.push({ accountId: 'acc-inv', debitCents: 0, creditCents: totalCogsCents, memo: `${receiptNo} Inventory Relief` })
     }
 
     const je = postJournal(draft, {
@@ -209,10 +293,12 @@ export function completePosSale(params: {
       lines: jeLines,
     })
 
-    openShift.cashSales = round2(openShift.cashSales + params.payments.cash)
-    openShift.eftposSales = round2(openShift.eftposSales + params.payments.eftpos)
-    openShift.accountSales = round2(openShift.accountSales + params.payments.account)
-    openShift.expectedCash = round2(openShift.openingFloat + openShift.cashSales)
+    openShift.cashSalesCents += cashAppliedCents
+    openShift.eftposSalesCents += params.payments.eftposCents
+    openShift.voucherSalesCents += params.payments.voucherCents
+    openShift.accountSalesCents += params.payments.accountCents
+    openShift.roundingTotalCents += roundingCents
+    openShift.expectedCashCents = openShift.openingFloatCents + openShift.cashSalesCents
 
     createdSale = {
       id: saleId,
@@ -221,10 +307,17 @@ export function completePosSale(params: {
       tillId: openShift.tillId,
       customerId: params.customerId,
       lines: saleLines,
-      payments: params.payments,
-      totalIncGst,
-      gstTotal,
-      status: 'completed',
+      payments: {
+        cashTenderedCents: params.payments.cashTenderedCents,
+        cashAppliedCents,
+        roundingCents,
+        eftposCents: params.payments.eftposCents,
+        voucherCents: params.payments.voucherCents,
+        accountCents: params.payments.accountCents,
+      },
+      surchargeCents,
+      totalIncGstCents,
+      gstTotalCents,
       journalEntryId: je.id,
       createdAt: nowIso,
     }
@@ -233,33 +326,245 @@ export function completePosSale(params: {
   return createdSale
 }
 
-export function closeAndReopenShift(countedCash: number): void {
+export function refundPosSale(saleId: string, reason: 'restock' | 'wastage'): PosSale {
+  let refundSale!: PosSale
+  updateDb((draft) => {
+    const orig = draft.sales.find((s) => s.id === saleId)
+    const openShift = draft.shifts.find((s) => s.status === 'open')
+    if (!orig || !openShift) throw new Error('Original sale or open shift not found')
+
+    const today = new Date().toISOString().slice(0, 10)
+    const nowIso = new Date().toISOString()
+    const seq = draft.meta.nextReceiptSeq++
+    const refundId = `refund-${seq}`
+    const receiptNo = `RFND-${seq}`
+
+    let totalCogsCents = 0
+    for (const l of orig.lines) {
+      totalCogsCents += l.lineCostCents
+      const item = draft.items.find((i) => i.id === l.itemId)
+      if (item && reason === 'restock') {
+        item.qohMilli += l.qtyMilli
+        draft.stockMovements.unshift({
+          id: `mv-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          itemId: item.id,
+          itemName: item.name,
+          deltaMilli: l.qtyMilli,
+          unitCostMicro: item.avgCostMicro,
+          totalCostCents: l.lineCostCents,
+          reason: 'refund',
+          sourceType: 'pos_refund',
+          sourceId: refundId,
+          createdAt: nowIso,
+        })
+      } else if (item && reason === 'wastage') {
+        draft.stockMovements.unshift({
+          id: `mv-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          itemId: item.id,
+          itemName: item.name,
+          deltaMilli: 0,
+          unitCostMicro: item.avgCostMicro,
+          totalCostCents: -l.lineCostCents,
+          reason: 'wastage',
+          sourceType: 'pos_refund',
+          sourceId: refundId,
+          createdAt: nowIso,
+        })
+      }
+    }
+
+    const salesExCents = orig.totalIncGstCents - orig.gstTotalCents
+    const jeLines: JournalLine[] = [
+      { accountId: 'acc-sales-shop', debitCents: salesExCents, creditCents: 0, taxCodeId: 'S', memo: `${receiptNo} Refund` },
+      ...(orig.gstTotalCents > 0 ? [{ accountId: 'acc-gst-col', debitCents: orig.gstTotalCents, creditCents: 0, taxCodeId: 'S' as const, memo: `${receiptNo} GST` }] : []),
+      { accountId: 'acc-cash-till', debitCents: 0, creditCents: orig.totalIncGstCents, memo: `${receiptNo} Cash Refund` },
+    ]
+    if (totalCogsCents > 0) {
+      jeLines.push({
+        accountId: reason === 'restock' ? 'acc-inv' : 'acc-shrinkage',
+        debitCents: totalCogsCents,
+        creditCents: 0,
+        memo: `${receiptNo} ${reason === 'restock' ? 'Restock' : 'Spoiled/Wastage'}`,
+      })
+      jeLines.push({ accountId: 'acc-cogs', debitCents: 0, creditCents: totalCogsCents, memo: `${receiptNo} Reverse COGS` })
+    }
+
+    const je = postJournal(draft, {
+      postingDate: today,
+      sourceType: 'pos_refund',
+      sourceId: refundId,
+      memo: `POS Refund ${receiptNo} (orig ${orig.receiptNo})`,
+      lines: jeLines,
+    })
+
+    openShift.cashSalesCents -= orig.totalIncGstCents
+    openShift.expectedCashCents = openShift.openingFloatCents + openShift.cashSalesCents
+
+    refundSale = {
+      ...orig,
+      id: refundId,
+      receiptNo,
+      isRefund: true,
+      refundReason: reason,
+      journalEntryId: je.id,
+      createdAt: nowIso,
+    }
+    draft.sales.unshift(refundSale)
+  })
+  return refundSale
+}
+
+export function closeAndReopenShift(countedCashCents: number, keepFloatCents = 40000): void {
   updateDb((draft) => {
     const openShift = draft.shifts.find((s) => s.status === 'open')
+    const today = new Date().toISOString().slice(0, 10)
     if (openShift) {
-      openShift.countedCash = countedCash
-      openShift.variance = round2(countedCash - openShift.expectedCash)
+      const varianceCents = countedCashCents - openShift.expectedCashCents
+      const bankDropCents = Math.max(0, countedCashCents - keepFloatCents)
+      openShift.countedCashCents = countedCashCents
+      openShift.varianceCents = varianceCents
+      openShift.bankDropCents = bankDropCents
       openShift.status = 'closed'
       openShift.closedAt = new Date().toISOString()
+
+      const jeLines: JournalLine[] = []
+      if (varianceCents > 0) {
+        jeLines.push({ accountId: 'acc-cash-till', debitCents: varianceCents, creditCents: 0, memo: 'Till Cash Over' })
+        jeLines.push({ accountId: 'acc-till-var', debitCents: 0, creditCents: varianceCents, memo: 'Till Over/Short' })
+      } else if (varianceCents < 0) {
+        jeLines.push({ accountId: 'acc-till-var', debitCents: Math.abs(varianceCents), creditCents: 0, memo: 'Till Over/Short' })
+        jeLines.push({ accountId: 'acc-cash-till', debitCents: 0, creditCents: Math.abs(varianceCents), memo: 'Till Cash Short' })
+      }
+      if (bankDropCents > 0) {
+        jeLines.push({ accountId: 'acc-bank-main', debitCents: bankDropCents, creditCents: 0, memo: 'Cash Banking Drop' })
+        jeLines.push({ accountId: 'acc-cash-till', debitCents: 0, creditCents: bankDropCents, memo: 'Cash Register Drop' })
+        draft.bankTransactions.unshift({
+          id: `bt-cash-${Date.now()}`,
+          bankAccountId: 'acc-bank-main',
+          date: today,
+          payee: 'Cash Banking Deposit',
+          memo: `Z-Read ${openShift.tillId} Cash Drop`,
+          amountCents: bankDropCents,
+          status: 'matched',
+          matchedSourceType: 'shift_close',
+          matchedSourceId: openShift.id,
+        })
+      }
+      if (openShift.eftposSalesCents > 0) {
+        jeLines.push({ accountId: 'acc-bank-main', debitCents: openShift.eftposSalesCents, creditCents: 0, memo: 'EFTPOS Settlement' })
+        jeLines.push({ accountId: 'acc-eftpos', debitCents: 0, creditCents: openShift.eftposSalesCents, memo: 'Clear Undeposited EFTPOS' })
+        draft.bankTransactions.unshift({
+          id: `bt-eft-${Date.now()}`,
+          bankAccountId: 'acc-bank-main',
+          date: today,
+          payee: 'EFTPOS Daily Settlement',
+          memo: `Z-Read ${openShift.tillId} EFTPOS Batch`,
+          amountCents: openShift.eftposSalesCents,
+          status: 'matched',
+          matchedSourceType: 'shift_close',
+          matchedSourceId: openShift.id,
+        })
+      }
+      if (jeLines.length > 0) {
+        postJournal(draft, {
+          postingDate: today,
+          sourceType: 'shift_close',
+          sourceId: openShift.id,
+          memo: `Shift Z-Read ${openShift.tillId}`,
+          lines: jeLines,
+        })
+      }
     }
+
+    const nextFloat = openShift ? Math.min(countedCashCents, keepFloatCents) : keepFloatCents
     draft.shifts.unshift({
       id: `shift-${draft.shifts.length + 1}`,
       tillId: 'Till 1 (Main Counter)',
       openedBy: 'Demo Cashier',
       openedAt: new Date().toISOString(),
-      openingFloat: countedCash || 400,
-      cashSales: 0,
-      eftposSales: 0,
-      accountSales: 0,
-      expectedCash: countedCash || 400,
+      openingFloatCents: nextFloat,
+      cashSalesCents: 0,
+      eftposSalesCents: 0,
+      voucherSalesCents: 0,
+      accountSalesCents: 0,
+      roundingTotalCents: 0,
+      expectedCashCents: nextFloat,
       status: 'open',
     })
   })
 }
 
+export function buildAssembly(assemblyItemId: string, unitsToBuild: number): void {
+  updateDb((draft) => {
+    const parent = draft.items.find((i) => i.id === assemblyItemId)
+    if (!parent || !parent.bomComponents?.length || unitsToBuild <= 0) return
+
+    const nowIso = new Date().toISOString()
+    const today = nowIso.slice(0, 10)
+    const buildId = `asm-${Date.now()}`
+    let totalBuildCostCents = 0
+
+    for (const comp of parent.bomComponents) {
+      const compItem = draft.items.find((i) => i.id === comp.itemId)
+      if (!compItem) continue
+      const consumedMilli = Math.round(comp.qtyMilli * unitsToBuild)
+      const compCostCents = Math.round((consumedMilli / 10000) * (compItem.avgCostMicro / 100))
+      totalBuildCostCents += compCostCents
+      compItem.qohMilli -= consumedMilli
+
+      draft.stockMovements.unshift({
+        id: `mv-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        itemId: compItem.id,
+        itemName: compItem.name,
+        deltaMilli: -consumedMilli,
+        unitCostMicro: compItem.avgCostMicro,
+        totalCostCents: -compCostCents,
+        reason: 'assembly_consume',
+        sourceType: 'assembly_build',
+        sourceId: buildId,
+        createdAt: nowIso,
+      })
+    }
+
+    const addedMilli = Math.round(unitsToBuild * 10000)
+    const unitCostMicro = Math.round((totalBuildCostCents * 100) / unitsToBuild)
+    const oldValCents = Math.max(0, parent.qohMilli / 10000) * (parent.avgCostMicro / 100)
+    const newQtyUnits = (parent.qohMilli + addedMilli) / 10000
+    parent.avgCostMicro = newQtyUnits > 0 ? Math.round(((oldValCents + totalBuildCostCents) / newQtyUnits) * 100) : unitCostMicro
+    parent.qohMilli += addedMilli
+
+    draft.stockMovements.unshift({
+      id: `mv-${Date.now()}-parent`,
+      itemId: parent.id,
+      itemName: parent.name,
+      deltaMilli: addedMilli,
+      unitCostMicro,
+      totalCostCents: totalBuildCostCents,
+      reason: 'assembly_build',
+      sourceType: 'assembly_build',
+      sourceId: buildId,
+      createdAt: nowIso,
+    })
+
+    // Inventory Asset ↔ Inventory Asset reclassification memo for audit trail
+    if (totalBuildCostCents > 0) {
+      postJournal(draft, {
+        postingDate: today,
+        sourceType: 'assembly_build',
+        sourceId: buildId,
+        memo: `Built ${unitsToBuild}× ${parent.name}`,
+        lines: [
+          { accountId: parent.assetAccountId, debitCents: totalBuildCostCents, creditCents: 0, memo: 'Finished Pack' },
+          { accountId: 'acc-inv', debitCents: 0, creditCents: totalBuildCostCents, memo: 'Consumed Bulk & Packaging' },
+        ],
+      })
+    }
+  })
+}
+
 export function createPurchaseOrder(params: {
   supplierId: string
-  lines: { itemId: string; qtyOrdered: number; unitCostExGst: number }[]
+  lines: { itemId: string; qtyOrderedMilli: number; unitCostExGstCents: number }[]
 }): PurchaseOrder {
   let po!: PurchaseOrder
   updateDb((draft) => {
@@ -269,9 +574,9 @@ export function createPurchaseOrder(params: {
       return {
         itemId: item.id,
         itemName: item.name,
-        qtyOrdered: l.qtyOrdered,
-        qtyReceived: 0,
-        unitCostExGst: l.unitCostExGst,
+        qtyOrderedMilli: l.qtyOrderedMilli,
+        qtyReceivedMilli: 0,
+        unitCostExGstCents: l.unitCostExGstCents,
         taxCodeId: item.taxCodeId,
       }
     })
@@ -282,14 +587,63 @@ export function createPurchaseOrder(params: {
       orderDate: new Date().toISOString().slice(0, 10),
       status: 'sent',
       lines: poLines,
-      totalExGst: round2(poLines.reduce((s, l) => s + l.qtyOrdered * l.unitCostExGst, 0)),
+      totalExGstCents: poLines.reduce(
+        (s, l) => s + Math.round((l.qtyOrderedMilli / 10000) * l.unitCostExGstCents),
+        0,
+      ),
     }
     draft.purchaseOrders.unshift(po)
   })
   return po
 }
 
-export function receivePurchaseOrderAsBill(poId: string, supplierInvoiceNo: string): SupplierBill {
+export function autoGenerateReorderPos(): number {
+  let created = 0
+  updateDb((draft) => {
+    const lowItems = draft.items.filter((i) => i.type === 'STOCK' && i.qohMilli <= i.reorderPointMilli)
+    const bySup = new Map<string, typeof lowItems>()
+    for (const it of lowItems) {
+      const arr = bySup.get(it.preferredSupplierId) ?? []
+      arr.push(it)
+      bySup.set(it.preferredSupplierId, arr)
+    }
+    const today = new Date().toISOString().slice(0, 10)
+    for (const [supplierId, list] of bySup.entries()) {
+      const seq = draft.meta.nextPoSeq++
+      const lines = list.slice(0, 15).map((it) => {
+        const orderUnits = Math.max(5, Math.ceil((it.reorderPointMilli * 2 - it.qohMilli) / 10000))
+        return {
+          itemId: it.id,
+          itemName: it.name,
+          qtyOrderedMilli: orderUnits * 10000,
+          qtyReceivedMilli: 0,
+          unitCostExGstCents: Math.round(it.avgCostMicro / 100),
+          taxCodeId: it.taxCodeId,
+        }
+      })
+      draft.purchaseOrders.unshift({
+        id: `po-${seq}`,
+        poNumber: `PO-${seq}`,
+        supplierId,
+        orderDate: today,
+        status: 'draft',
+        lines,
+        totalExGstCents: lines.reduce(
+          (s, l) => s + Math.round((l.qtyOrderedMilli / 10000) * l.unitCostExGstCents),
+          0,
+        ),
+      })
+      created++
+    }
+  })
+  return created
+}
+
+export function receivePurchaseOrderAsBill(
+  poId: string,
+  supplierInvoiceNo: string,
+  receiveFraction = 1,
+): SupplierBill {
   let bill!: SupplierBill
   updateDb((draft) => {
     const po = draft.purchaseOrders.find((p) => p.id === poId)
@@ -298,32 +652,38 @@ export function receivePurchaseOrderAsBill(poId: string, supplierInvoiceNo: stri
     const nowIso = new Date().toISOString()
     const billId = `bill-${Date.now()}`
 
-    let totalEx = 0
-    let gstTotal = 0
+    let totalExCents = 0
+    let gstTotalCents = 0
     const billLines: SupplierBill['lines'] = []
 
     for (const l of po.lines) {
-      const qty = l.qtyOrdered - l.qtyReceived
-      if (qty <= 0) continue
-      l.qtyReceived = l.qtyOrdered
+      const remaining = l.qtyOrderedMilli - l.qtyReceivedMilli
+      if (remaining <= 0) continue
+      const qtyMilli = Math.round(remaining * receiveFraction)
+      if (qtyMilli <= 0) continue
+      l.qtyReceivedMilli += qtyMilli
+
       const item = draft.items.find((i) => i.id === l.itemId)
-      const lineEx = round2(qty * l.unitCostExGst)
-      const lineGst = l.taxCodeId === 'S' ? round2(lineEx * 0.15) : 0
-      totalEx = round2(totalEx + lineEx)
-      gstTotal = round2(gstTotal + lineGst)
+      const lineExCents = Math.round((qtyMilli / 10000) * l.unitCostExGstCents)
+      const lineGstCents = l.taxCodeId === 'S' ? Math.round(lineExCents * 0.15) : 0
+      totalExCents += lineExCents
+      gstTotalCents += lineGstCents
 
       if (item) {
-        const oldVal = Math.max(0, item.qoh) * item.avgCost
-        const newQty = round2(item.qoh + qty)
-        item.avgCost = newQty > 0 ? round2((oldVal + lineEx) / newQty) : l.unitCostExGst
-        item.qoh = newQty
+        const oldValCents = Math.max(0, item.qohMilli / 10000) * (item.avgCostMicro / 100)
+        const newQtyUnits = (item.qohMilli + qtyMilli) / 10000
+        item.avgCostMicro =
+          newQtyUnits > 0
+            ? Math.round(((oldValCents + lineExCents) / newQtyUnits) * 100)
+            : l.unitCostExGstCents * 100
+        item.qohMilli += qtyMilli
         draft.stockMovements.unshift({
           id: `mv-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           itemId: item.id,
           itemName: item.name,
-          deltaQty: qty,
-          unitCost: l.unitCostExGst,
-          totalCost: lineEx,
+          deltaMilli: qtyMilli,
+          unitCostMicro: l.unitCostExGstCents * 100,
+          totalCostCents: lineExCents,
           reason: 'bill_receive',
           sourceType: 'supplier_bill',
           sourceId: billId,
@@ -335,16 +695,17 @@ export function receivePurchaseOrderAsBill(poId: string, supplierInvoiceNo: stri
         itemId: l.itemId,
         accountId: 'acc-inv',
         description: l.itemName,
-        qty,
-        unitCostExGst: l.unitCostExGst,
+        qtyMilli,
+        unitCostExGstCents: l.unitCostExGstCents,
         taxCodeId: l.taxCodeId,
-        gstAmount: lineGst,
-        lineTotalIncGst: round2(lineEx + lineGst),
+        gstCents: lineGstCents,
+        lineTotalIncGstCents: lineExCents + lineGstCents,
       })
     }
 
-    po.status = 'closed'
-    const totalIncGst = round2(totalEx + gstTotal)
+    const allDone = po.lines.every((l) => l.qtyReceivedMilli >= l.qtyOrderedMilli)
+    po.status = allDone ? 'closed' : 'partial'
+    const totalIncGstCents = totalExCents + gstTotalCents
 
     const je = postJournal(draft, {
       postingDate: today,
@@ -352,9 +713,9 @@ export function receivePurchaseOrderAsBill(poId: string, supplierInvoiceNo: stri
       sourceId: billId,
       memo: `Supplier Bill ${supplierInvoiceNo} (${po.poNumber})`,
       lines: [
-        { accountId: 'acc-inv', debit: totalEx, credit: 0, taxCodeId: 'S', memo: 'Stock Received' },
-        ...(gstTotal > 0 ? [{ accountId: 'acc-gst-paid', debit: gstTotal, credit: 0, taxCodeId: 'S' as const, memo: 'GST Paid' }] : []),
-        { accountId: 'acc-ap', debit: 0, credit: totalIncGst, memo: 'Accounts Payable' },
+        { accountId: 'acc-inv', debitCents: totalExCents, creditCents: 0, taxCodeId: 'S', memo: 'Stock Received' },
+        ...(gstTotalCents > 0 ? [{ accountId: 'acc-gst-paid', debitCents: gstTotalCents, creditCents: 0, taxCodeId: 'S' as const, memo: 'GST Paid' }] : []),
+        { accountId: 'acc-ap', debitCents: 0, creditCents: totalIncGstCents, memo: 'Accounts Payable' },
       ],
     })
 
@@ -366,9 +727,69 @@ export function receivePurchaseOrderAsBill(poId: string, supplierInvoiceNo: stri
       billDate: today,
       dueDate: today,
       lines: billLines,
-      totalIncGst,
-      gstTotal,
-      balanceDue: totalIncGst,
+      totalIncGstCents,
+      gstTotalCents,
+      balanceDueCents: totalIncGstCents,
+      status: 'open',
+      journalEntryId: je.id,
+    }
+    draft.supplierBills.unshift(bill)
+  })
+  return bill
+}
+
+export function createDirectSupplierBill(params: {
+  supplierId: string
+  supplierInvoiceNo: string
+  lines: { accountId: string; description: string; amountExGstCents: number; taxCodeId: TaxCodeId }[]
+}): SupplierBill {
+  let bill!: SupplierBill
+  updateDb((draft) => {
+    const today = new Date().toISOString().slice(0, 10)
+    const billId = `bill-${Date.now()}`
+    let totalIncGstCents = 0
+    let gstTotalCents = 0
+    const jeLines: JournalLine[] = []
+    const billLines: SupplierBill['lines'] = []
+
+    for (const l of params.lines) {
+      const gst = l.taxCodeId === 'S' ? Math.round(l.amountExGstCents * 0.15) : 0
+      totalIncGstCents += l.amountExGstCents + gst
+      gstTotalCents += gst
+      jeLines.push({ accountId: l.accountId, debitCents: l.amountExGstCents, creditCents: 0, taxCodeId: l.taxCodeId, memo: l.description })
+      billLines.push({
+        accountId: l.accountId,
+        description: l.description,
+        qtyMilli: 10000,
+        unitCostExGstCents: l.amountExGstCents,
+        taxCodeId: l.taxCodeId,
+        gstCents: gst,
+        lineTotalIncGstCents: l.amountExGstCents + gst,
+      })
+    }
+    if (gstTotalCents > 0) {
+      jeLines.push({ accountId: 'acc-gst-paid', debitCents: gstTotalCents, creditCents: 0, taxCodeId: 'S', memo: 'GST Paid' })
+    }
+    jeLines.push({ accountId: 'acc-ap', debitCents: 0, creditCents: totalIncGstCents, memo: 'Accounts Payable' })
+
+    const je = postJournal(draft, {
+      postingDate: today,
+      sourceType: 'supplier_bill',
+      sourceId: billId,
+      memo: `Expense Bill ${params.supplierInvoiceNo}`,
+      lines: jeLines,
+    })
+
+    bill = {
+      id: billId,
+      supplierInvoiceNo: params.supplierInvoiceNo,
+      supplierId: params.supplierId,
+      billDate: today,
+      dueDate: today,
+      lines: billLines,
+      totalIncGstCents,
+      gstTotalCents,
+      balanceDueCents: totalIncGstCents,
       status: 'open',
       journalEntryId: je.id,
     }
@@ -380,18 +801,20 @@ export function receivePurchaseOrderAsBill(poId: string, supplierInvoiceNo: stri
 export function paySupplierBill(billId: string): void {
   updateDb((draft) => {
     const bill = draft.supplierBills.find((b) => b.id === billId)
-    if (!bill || bill.balanceDue <= 0) return
-    const amt = bill.balanceDue
-    bill.balanceDue = 0
+    if (!bill || bill.balanceDueCents <= 0) return
+    const amt = bill.balanceDueCents
+    const today = new Date().toISOString().slice(0, 10)
+    bill.balanceDueCents = 0
+    bill.paidDate = today
     bill.status = 'paid'
     postJournal(draft, {
-      postingDate: new Date().toISOString().slice(0, 10),
+      postingDate: today,
       sourceType: 'bill_payment',
       sourceId: bill.id,
       memo: `Pay Supplier Bill ${bill.supplierInvoiceNo}`,
       lines: [
-        { accountId: 'acc-ap', debit: amt, credit: 0, memo: 'Clear AP' },
-        { accountId: 'acc-bank-main', debit: 0, credit: amt, memo: 'Bank Payment' },
+        { accountId: 'acc-ap', debitCents: amt, creditCents: 0, memo: 'Clear AP' },
+        { accountId: 'acc-bank-main', debitCents: 0, creditCents: amt, memo: 'Bank Payment' },
       ],
     })
   })
@@ -399,43 +822,45 @@ export function paySupplierBill(billId: string): void {
 
 export function createCustomerInvoice(params: {
   customerId: string
-  lines: { itemId: string; qty: number; unitPriceIncGst: number }[]
+  isCreditNote?: boolean
+  lines: { itemId: string; qtyMilli: number; unitPriceIncGstCents: number }[]
 }): Invoice {
   let inv!: Invoice
   updateDb((draft) => {
     const seq = draft.meta.nextInvSeq++
-    const invId = `inv-${seq}`
-    const invoiceNo = `INV-${seq}`
+    const isCN = Boolean(params.isCreditNote)
+    const invId = `${isCN ? 'cn' : 'inv'}-${seq}`
+    const invoiceNo = `${isCN ? 'CRN' : 'INV'}-${seq}`
     const today = new Date().toISOString().slice(0, 10)
     const nowIso = new Date().toISOString()
 
-    let totalIncGst = 0
-    let gstTotal = 0
-    let totalCogs = 0
+    let totalIncGstCents = 0
+    let gstTotalCents = 0
+    let totalCogsCents = 0
     const incomeMap = new Map<string, number>()
     const invLines: Invoice['lines'] = []
 
     for (const l of params.lines) {
       const item = draft.items.find((i) => i.id === l.itemId)!
-      const lineTotal = round2(l.qty * l.unitPriceIncGst)
-      const lineEx = round2(lineTotal / 1.15)
-      const lineGst = round2(lineTotal - lineEx)
-      const lineCost = round2(l.qty * item.avgCost)
+      const lineTotal = Math.round((l.qtyMilli / 10000) * l.unitPriceIncGstCents)
+      const lineEx = item.taxCodeId === 'S' ? Math.round((lineTotal * 100) / 115) : lineTotal
+      const lineGst = lineTotal - lineEx
+      const lineCost = Math.round((l.qtyMilli / 10000) * (item.avgCostMicro / 100))
 
-      totalIncGst = round2(totalIncGst + lineTotal)
-      gstTotal = round2(gstTotal + lineGst)
-      totalCogs = round2(totalCogs + lineCost)
-      incomeMap.set(item.incomeAccountId, round2((incomeMap.get(item.incomeAccountId) ?? 0) + lineEx))
+      totalIncGstCents += lineTotal
+      gstTotalCents += lineGst
+      totalCogsCents += lineCost
+      incomeMap.set(item.incomeAccountId, (incomeMap.get(item.incomeAccountId) ?? 0) + lineEx)
 
-      item.qoh = round2(item.qoh - l.qty)
+      item.qohMilli += isCN ? l.qtyMilli : -l.qtyMilli
       draft.stockMovements.unshift({
         id: `mv-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         itemId: item.id,
         itemName: item.name,
-        deltaQty: -l.qty,
-        unitCost: item.avgCost,
-        totalCost: -lineCost,
-        reason: 'sale',
+        deltaMilli: isCN ? l.qtyMilli : -l.qtyMilli,
+        unitCostMicro: item.avgCostMicro,
+        totalCostCents: isCN ? lineCost : -lineCost,
+        reason: isCN ? 'refund' : 'sale',
         sourceType: 'invoice',
         sourceId: invId,
         createdAt: nowIso,
@@ -444,38 +869,44 @@ export function createCustomerInvoice(params: {
       invLines.push({
         itemId: item.id,
         description: item.name,
-        qty: l.qty,
-        unitPriceIncGst: l.unitPriceIncGst,
+        qtyMilli: l.qtyMilli,
+        unitPriceIncGstCents: l.unitPriceIncGstCents,
         taxCodeId: item.taxCodeId,
-        gstAmount: lineGst,
-        lineTotalIncGst: lineTotal,
-        lineCost,
+        gstCents: lineGst,
+        lineTotalIncGstCents: lineTotal,
+        lineCostCents: lineCost,
       })
     }
 
-    const jeLines: JournalLine[] = [
-      { accountId: 'acc-ar', debit: totalIncGst, credit: 0, memo: `${invoiceNo} AR` },
-      ...[...incomeMap.entries()].map(([accId, amt]) => ({
-        accountId: accId,
-        debit: 0,
-        credit: amt,
-        taxCodeId: 'S' as const,
-        memo: `${invoiceNo} Sales`,
-      })),
-      ...(gstTotal > 0 ? [{ accountId: 'acc-gst-col', debit: 0, credit: gstTotal, taxCodeId: 'S' as const, memo: `${invoiceNo} GST` }] : []),
-      ...(totalCogs > 0
-        ? [
-            { accountId: 'acc-cogs', debit: totalCogs, credit: 0, memo: `${invoiceNo} COGS` },
-            { accountId: 'acc-inv', debit: 0, credit: totalCogs, memo: `${invoiceNo} Inventory` },
-          ]
-        : []),
-    ]
+    const jeLines: JournalLine[] = isCN
+      ? [
+          ...[...incomeMap.entries()].map(([accId, amt]) => ({ accountId: accId, debitCents: amt, creditCents: 0, taxCodeId: 'S' as const, memo: `${invoiceNo} Credit` })),
+          ...(gstTotalCents > 0 ? [{ accountId: 'acc-gst-col', debitCents: gstTotalCents, creditCents: 0, taxCodeId: 'S' as const, memo: `${invoiceNo} GST` }] : []),
+          { accountId: 'acc-ar', debitCents: 0, creditCents: totalIncGstCents, memo: `${invoiceNo} AR Credit` },
+          ...(totalCogsCents > 0
+            ? [
+                { accountId: 'acc-inv', debitCents: totalCogsCents, creditCents: 0, memo: `${invoiceNo} Restock` },
+                { accountId: 'acc-cogs', debitCents: 0, creditCents: totalCogsCents, memo: `${invoiceNo} Reverse COGS` },
+              ]
+            : []),
+        ]
+      : [
+          { accountId: 'acc-ar', debitCents: totalIncGstCents, creditCents: 0, memo: `${invoiceNo} AR` },
+          ...[...incomeMap.entries()].map(([accId, amt]) => ({ accountId: accId, debitCents: 0, creditCents: amt, taxCodeId: 'S' as const, memo: `${invoiceNo} Sales` })),
+          ...(gstTotalCents > 0 ? [{ accountId: 'acc-gst-col', debitCents: 0, creditCents: gstTotalCents, taxCodeId: 'S' as const, memo: `${invoiceNo} GST` }] : []),
+          ...(totalCogsCents > 0
+            ? [
+                { accountId: 'acc-cogs', debitCents: totalCogsCents, creditCents: 0, memo: `${invoiceNo} COGS` },
+                { accountId: 'acc-inv', debitCents: 0, creditCents: totalCogsCents, memo: `${invoiceNo} Inventory` },
+              ]
+            : []),
+        ]
 
     const je = postJournal(draft, {
       postingDate: today,
       sourceType: 'invoice',
       sourceId: invId,
-      memo: `Tax Invoice ${invoiceNo}`,
+      memo: `${isCN ? 'Credit Note' : 'Tax Invoice'} ${invoiceNo}`,
       lines: jeLines,
     })
 
@@ -485,12 +916,12 @@ export function createCustomerInvoice(params: {
       customerId: params.customerId,
       issueDate: today,
       dueDate: today,
-      isCreditNote: false,
+      isCreditNote: isCN,
       lines: invLines,
-      totalIncGst,
-      gstTotal,
-      balanceDue: totalIncGst,
-      status: 'open',
+      totalIncGstCents,
+      gstTotalCents,
+      balanceDueCents: isCN ? 0 : totalIncGstCents,
+      status: isCN ? 'paid' : 'open',
       journalEntryId: je.id,
     }
     draft.invoices.unshift(inv)
@@ -501,31 +932,45 @@ export function createCustomerInvoice(params: {
 export function receiveCustomerPayment(invoiceId: string): void {
   updateDb((draft) => {
     const inv = draft.invoices.find((i) => i.id === invoiceId)
-    if (!inv || inv.balanceDue <= 0) return
-    const amt = inv.balanceDue
-    inv.balanceDue = 0
+    if (!inv || inv.balanceDueCents <= 0) return
+    const amt = inv.balanceDueCents
+    const today = new Date().toISOString().slice(0, 10)
+    inv.balanceDueCents = 0
+    inv.paidDate = today
     inv.status = 'paid'
     postJournal(draft, {
-      postingDate: new Date().toISOString().slice(0, 10),
+      postingDate: today,
       sourceType: 'customer_receipt',
       sourceId: inv.id,
       memo: `Customer Payment for ${inv.invoiceNo}`,
       lines: [
-        { accountId: 'acc-bank-main', debit: amt, credit: 0, memo: 'Bank Deposit' },
-        { accountId: 'acc-ar', debit: 0, credit: amt, memo: 'Clear AR' },
+        { accountId: 'acc-bank-main', debitCents: amt, creditCents: 0, memo: 'Bank Deposit' },
+        { accountId: 'acc-ar', debitCents: 0, creditCents: amt, memo: 'Clear AR' },
       ],
     })
   })
 }
 
-export function adjustStock(itemId: string, newCount: number, reason: 'stocktake' | 'wastage'): void {
+export function createManualJournal(memo: string, lines: JournalLine[]): void {
+  updateDb((draft) => {
+    postJournal(draft, {
+      postingDate: new Date().toISOString().slice(0, 10),
+      sourceType: 'manual',
+      sourceId: `manual-${Date.now()}`,
+      memo: memo || 'Manual General Journal',
+      lines,
+    })
+  })
+}
+
+export function adjustStock(itemId: string, newCountMilli: number, reason: 'stocktake' | 'wastage'): void {
   updateDb((draft) => {
     const item = draft.items.find((i) => i.id === itemId)
     if (!item) return
-    const delta = round2(newCount - item.qoh)
-    if (delta === 0) return
-    const valDelta = round2(Math.abs(delta) * item.avgCost)
-    item.qoh = round2(newCount)
+    const deltaMilli = newCountMilli - item.qohMilli
+    if (deltaMilli === 0) return
+    const valDeltaCents = Math.round((Math.abs(deltaMilli) / 10000) * (item.avgCostMicro / 100))
+    item.qohMilli = newCountMilli
 
     const today = new Date().toISOString().slice(0, 10)
     const nowIso = new Date().toISOString()
@@ -534,16 +979,16 @@ export function adjustStock(itemId: string, newCount: number, reason: 'stocktake
       postingDate: today,
       sourceType: 'stocktake',
       sourceId: item.id,
-      memo: `${reason === 'wastage' ? 'Wastage' : 'Stocktake'} ${item.name} (${delta > 0 ? '+' : ''}${delta})`,
+      memo: `${reason === 'wastage' ? 'Wastage' : 'Stocktake'} ${item.name}`,
       lines:
-        delta < 0
+        deltaMilli < 0
           ? [
-              { accountId: 'acc-shrinkage', debit: valDelta, credit: 0, memo: 'Stock write-down' },
-              { accountId: 'acc-inv', debit: 0, credit: valDelta, memo: 'Inventory Asset' },
+              { accountId: 'acc-shrinkage', debitCents: valDeltaCents, creditCents: 0, memo: 'Stock write-down' },
+              { accountId: 'acc-inv', debitCents: 0, creditCents: valDeltaCents, memo: 'Inventory Asset' },
             ]
           : [
-              { accountId: 'acc-inv', debit: valDelta, credit: 0, memo: 'Inventory Asset' },
-              { accountId: 'acc-shrinkage', debit: 0, credit: valDelta, memo: 'Stocktake gain' },
+              { accountId: 'acc-inv', debitCents: valDeltaCents, creditCents: 0, memo: 'Inventory Asset' },
+              { accountId: 'acc-shrinkage', debitCents: 0, creditCents: valDeltaCents, memo: 'Stocktake gain' },
             ],
     })
 
@@ -551,9 +996,9 @@ export function adjustStock(itemId: string, newCount: number, reason: 'stocktake
       id: `mv-${Date.now()}`,
       itemId: item.id,
       itemName: item.name,
-      deltaQty: delta,
-      unitCost: item.avgCost,
-      totalCost: round2(delta * item.avgCost),
+      deltaMilli,
+      unitCostMicro: item.avgCostMicro,
+      totalCostCents: Math.round((deltaMilli / 10000) * (item.avgCostMicro / 100)),
       reason,
       sourceType: 'stocktake',
       sourceId: item.id,
@@ -571,6 +1016,72 @@ export function matchBankTransaction(txId: string): void {
   })
 }
 
+export function importBankCsv(csvText: string): number {
+  let count = 0
+  updateDb((draft) => {
+    const lines = csvText.split(/\r?\n/).filter((l) => l.trim())
+    for (const line of lines) {
+      const [date, payee, memo, amountRaw] = line.split(',').map((s) => s.trim().replace(/^"|"$/g, ''))
+      const amt = Number(amountRaw)
+      if (!date || !payee || !Number.isFinite(amt)) continue
+      const amountCents = Math.round(amt * 100)
+      const bt: BankTransaction = {
+        id: `bt-csv-${Date.now()}-${count}`,
+        bankAccountId: 'acc-bank-main',
+        date,
+        payee,
+        memo: memo || 'Imported CSV',
+        amountCents,
+        status: 'unmatched',
+      }
+      draft.bankTransactions.unshift(bt)
+      count++
+    }
+  })
+  return count
+}
+
+export function importParsedIif(parsed: ParsedIifResult, sanitizeForDemo: boolean): void {
+  updateDb((draft) => {
+    const today = new Date().toISOString().slice(0, 10)
+    const nowIso = new Date().toISOString()
+
+    const importedItems = parsed.items.map((it, idx) => {
+      if (!sanitizeForDemo) return it
+      // Sanitize sensitive cost/QOH/barcode when running in public demo mode
+      return {
+        ...it,
+        barcode: `9499${String(10000000 + idx).slice(0, 8)}`,
+        avgCostMicro: Math.round(it.priceExGstCents * 0.62 * 100),
+        qohMilli: it.isWeighted ? 125000 : 120000,
+      }
+    })
+
+    draft.items = importedItems
+    const totalInvCents = Math.round(
+      importedItems.reduce((sum, it) => sum + (it.qohMilli / 10000) * (it.avgCostMicro / 100), 0),
+    )
+    const totalOpeningEquityCents = 1450000 + 40000 + totalInvCents
+    draft.journalEntries = [
+      {
+        id: 'je-opening',
+        entryNo: 'JE-0001',
+        postingDate: today,
+        sourceType: 'opening',
+        sourceId: 'iif-import',
+        memo: `Reckon IIF Import (${parsed.items.length} items, ${parsed.boms.length} BOMs)`,
+        createdAt: nowIso,
+        lines: [
+          { accountId: 'acc-bank-main', debitCents: 1450000, creditCents: 0, memo: 'Opening Bank' },
+          { accountId: 'acc-cash-till', debitCents: 40000, creditCents: 0, memo: 'Till Float' },
+          { accountId: 'acc-inv', debitCents: totalInvCents, creditCents: 0, memo: 'Imported Inventory' },
+          { accountId: 'acc-equity', debitCents: 0, creditCents: totalOpeningEquityCents, memo: 'Opening Equity' },
+        ],
+      },
+    ]
+  })
+}
+
 export function computeAccountBalances(db: SimDatabase): Map<string, number> {
   const balances = new Map<string, number>()
   for (const acc of db.accounts) {
@@ -581,8 +1092,11 @@ export function computeAccountBalances(db: SimDatabase): Map<string, number> {
       const acc = db.accounts.find((a) => a.id === line.accountId)
       if (!acc) continue
       const cur = balances.get(acc.id) ?? 0
-      const delta = acc.normalBalance === 'debit' ? line.debit - line.credit : line.credit - line.debit
-      balances.set(acc.id, round2(cur + delta))
+      const delta =
+        acc.normalBalance === 'debit'
+          ? line.debitCents - line.creditCents
+          : line.creditCents - line.debitCents
+      balances.set(acc.id, cur + delta)
     }
   }
   return balances
@@ -593,42 +1107,98 @@ export function computeFinancialStatements(db: SimDatabase) {
   const byType = (type: string) =>
     db.accounts
       .filter((a) => a.type === type)
-      .map((a) => ({ ...a, balance: bal.get(a.id) ?? 0 }))
+      .map((a) => ({ ...a, balanceCents: bal.get(a.id) ?? 0 }))
 
   const income = byType('Income')
   const cogs = byType('COGS')
   const expenses = byType('Expense')
-  const totalIncome = round2(income.reduce((s, a) => s + a.balance, 0))
-  const totalCogs = round2(cogs.reduce((s, a) => s + a.balance, 0))
-  const grossProfit = round2(totalIncome - totalCogs)
-  const totalExpenses = round2(expenses.reduce((s, a) => s + a.balance, 0))
-  const netProfit = round2(grossProfit - totalExpenses)
+  const totalIncomeCents = income.reduce(
+    (s, a) => s + (a.normalBalance === 'credit' ? a.balanceCents : -a.balanceCents),
+    0,
+  )
+  const totalCogsCents = cogs.reduce((s, a) => s + a.balanceCents, 0)
+  const grossProfitCents = totalIncomeCents - totalCogsCents
+  const totalExpensesCents = expenses.reduce((s, a) => s + a.balanceCents, 0)
+  const netProfitCents = grossProfitCents - totalExpensesCents
 
-  const gstCollected = bal.get('acc-gst-col') ?? 0
-  const gstPaid = bal.get('acc-gst-paid') ?? 0
-  const netGstOwing = round2(gstCollected - gstPaid)
+  // IRD GST101A Calculation respecting gstBasis ('payments' vs 'invoice')
+  const posSalesTotalCents = db.sales.reduce(
+    (s, sale) => s + (sale.isRefund ? -sale.totalIncGstCents : sale.totalIncGstCents),
+    0,
+  )
+  const posGstCents = db.sales.reduce(
+    (s, sale) => s + (sale.isRefund ? -sale.gstTotalCents : sale.gstTotalCents),
+    0,
+  )
+
+  const eligibleInvoices =
+    db.meta.gstBasis === 'payments'
+      ? db.invoices.filter((i) => i.status === 'paid' && !i.isCreditNote)
+      : db.invoices.filter((i) => !i.isCreditNote)
+  const invSalesCents = eligibleInvoices.reduce((s, i) => s + i.totalIncGstCents, 0)
+  const invGstCents = eligibleInvoices.reduce((s, i) => s + i.gstTotalCents, 0)
+
+  const eligibleBills =
+    db.meta.gstBasis === 'payments'
+      ? db.supplierBills.filter((b) => b.status === 'paid')
+      : db.supplierBills
+  const billPurchasesCents = eligibleBills.reduce((s, b) => s + b.totalIncGstCents, 0)
+  const billGstCents = eligibleBills.reduce((s, b) => s + b.gstTotalCents, 0)
+
+  const gstBox5TotalSalesCents = posSalesTotalCents + invSalesCents
+  const gstBox9GstCollectedCents = posGstCents + invGstCents
+  const gstBox11PurchasesCents = billPurchasesCents
+  const gstBox13GstPaidCents = billGstCents
+  const gstBox15NetPayableCents = gstBox9GstCollectedCents - gstBox13GstPaidCents
+
+  const glGstCollected = bal.get('acc-gst-col') ?? 0
+  const glGstPaid = bal.get('acc-gst-paid') ?? 0
+  const glNetGst = glGstCollected - glGstPaid
 
   const assets = [...byType('Bank'), ...byType('AR'), ...byType('Inventory')]
-  const liabilities = [...byType('AP'), { id: 'net-gst', code: '2299', name: 'Net GST Payable', type: 'GST', normalBalance: 'credit', defaultTaxCodeId: 'N', openingBalance: 0, balance: netGstOwing }]
-  const equity = [...byType('Equity'), { id: 'cur-earn', code: '3900', name: 'Current Year Earnings', type: 'Equity', normalBalance: 'credit', defaultTaxCodeId: 'N', openingBalance: 0, balance: netProfit }]
+  const liabilities = [
+    ...byType('AP'),
+    ...byType('Liability'),
+    {
+      id: 'net-gst',
+      code: '2299',
+      name: 'Net GST Payable (GL)',
+      type: 'GST' as const,
+      normalBalance: 'credit' as const,
+      defaultTaxCodeId: 'N' as const,
+      balanceCents: glNetGst,
+    },
+  ]
+  const equity = [
+    ...byType('Equity'),
+    {
+      id: 'cur-earn',
+      code: '3900',
+      name: 'Current Year Earnings',
+      type: 'Equity' as const,
+      normalBalance: 'credit' as const,
+      defaultTaxCodeId: 'N' as const,
+      balanceCents: netProfitCents,
+    },
+  ]
 
   return {
-    income,
-    cogs,
-    expenses,
-    totalIncome,
-    totalCogs,
-    grossProfit,
-    totalExpenses,
-    netProfit,
-    gstCollected,
-    gstPaid,
-    netGstOwing,
+    totalIncomeCents,
+    totalCogsCents,
+    grossProfitCents,
+    totalExpensesCents,
+    netProfitCents,
+    gstBox5TotalSalesCents,
+    gstBox9GstCollectedCents,
+    gstBox11PurchasesCents,
+    gstBox13GstPaidCents,
+    gstBox15NetPayableCents,
+    glNetGst,
+    totalAssetsCents: assets.reduce((s, a) => s + a.balanceCents, 0),
+    totalLiabilitiesCents: liabilities.reduce((s, a) => s + a.balanceCents, 0),
+    totalEquityCents: equity.reduce((s, a) => s + a.balanceCents, 0),
     assets,
     liabilities,
     equity,
-    totalAssets: round2(assets.reduce((s, a) => s + a.balance, 0)),
-    totalLiabilities: round2(liabilities.reduce((s, a) => s + a.balance, 0)),
-    totalEquity: round2(equity.reduce((s, a) => s + a.balance, 0)),
   }
 }

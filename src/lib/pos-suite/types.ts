@@ -4,43 +4,51 @@ export type AccountType =
   | 'Inventory'
   | 'AP'
   | 'GST'
+  | 'Liability'
   | 'Equity'
   | 'Income'
   | 'COGS'
   | 'Expense'
 
 export type TaxCodeId = 'S' | 'Z' | 'E' | 'N'
+export type GstBasis = 'payments' | 'invoice'
 
 export interface TaxCode {
   id: TaxCodeId
   name: string
-  rate: number // e.g. 0.15 for S, 0 for Z/E/N
+  rate: number // 0.15 for S, 0 for Z/E/N
 }
 
 export interface Account {
   id: string
   code: string
   name: string
+  parentAccountId?: string
   type: AccountType
   normalBalance: 'debit' | 'credit'
   defaultTaxCodeId: TaxCodeId
-  openingBalance: number
   isSystemAccount?: boolean
+}
+
+export interface AssemblyBomComponent {
+  itemId: string
+  qtyMilli: number // 10^-4 units (e.g. 0.25kg = 2500, 1 unit = 10000)
 }
 
 export interface Item {
   id: string
   sku: string
   name: string
+  fullName?: string
   category: string
   type: 'STOCK' | 'ASSEMBLY' | 'SERV'
   barcode: string
-  priceExGst: number
-  priceIncGst: number
-  price2: number // Member / bulk tier
-  avgCost: number
-  qoh: number
-  reorderPoint: number
+  priceExGstCents: number
+  priceIncGstCents: number
+  price2Cents: number // Member / wholesale tier
+  avgCostMicro: number // 10^-4 dollars (e.g. $2.60 = 26000)
+  qohMilli: number // 10^-4 units (e.g. 1.0 = 10000, 0.25kg = 2500)
+  reorderPointMilli: number
   taxCodeId: TaxCodeId
   incomeAccountId: string
   assetAccountId: string
@@ -48,16 +56,17 @@ export interface Item {
   preferredSupplierId: string
   isWeighted?: boolean
   itemPrompt?: string
+  bomComponents?: AssemblyBomComponent[]
 }
 
 export interface StockMovement {
   id: string
   itemId: string
   itemName: string
-  deltaQty: number
-  unitCost: number
-  totalCost: number
-  reason: 'sale' | 'refund' | 'bill_receive' | 'wastage' | 'stocktake' | 'opening'
+  deltaMilli: number
+  unitCostMicro: number
+  totalCostCents: number
+  reason: 'sale' | 'refund' | 'bill_receive' | 'wastage' | 'stocktake' | 'assembly_consume' | 'assembly_build'
   sourceType: string
   sourceId: string
   journalEntryId?: string
@@ -70,10 +79,9 @@ export interface PosMenuButton {
   row: number
   col: number
   label: string
-  sublabel?: string
   bgColor: string
   textColor: string
-  action: 'add_item' | 'open_page' | 'price_tier' | 'open_prompt'
+  action: 'add_item' | 'open_page'
   targetItemId?: string
   targetPageId?: string
 }
@@ -96,11 +104,13 @@ export interface PosMenuLayout {
 export interface PosSaleLine {
   itemId: string
   name: string
-  qty: number
-  unitPriceIncGst: number
-  gstAmount: number
-  lineTotalIncGst: number
-  lineCost: number
+  qtyMilli: number
+  unitPriceIncGstCents: number
+  discountCents: number
+  tareGrams?: number
+  gstCents: number
+  lineTotalIncGstCents: number
+  lineCostCents: number
   taxCodeId: TaxCodeId
 }
 
@@ -112,13 +122,18 @@ export interface PosSale {
   customerId?: string
   lines: PosSaleLine[]
   payments: {
-    cash: number
-    eftpos: number
-    account: number
+    cashTenderedCents: number
+    cashAppliedCents: number
+    roundingCents: number // NZ 10c Swedish rounding delta
+    eftposCents: number
+    voucherCents: number
+    accountCents: number
   }
-  totalIncGst: number
-  gstTotal: number
-  status: 'completed' | 'refunded'
+  surchargeCents: number
+  totalIncGstCents: number
+  gstTotalCents: number
+  isRefund?: boolean
+  refundReason?: 'restock' | 'wastage'
   journalEntryId: string
   createdAt: string
 }
@@ -128,13 +143,16 @@ export interface TillShift {
   tillId: string
   openedBy: string
   openedAt: string
-  openingFloat: number
-  cashSales: number
-  eftposSales: number
-  accountSales: number
-  expectedCash: number
-  countedCash?: number
-  variance?: number
+  openingFloatCents: number
+  cashSalesCents: number
+  eftposSalesCents: number
+  voucherSalesCents: number
+  accountSalesCents: number
+  roundingTotalCents: number
+  expectedCashCents: number
+  countedCashCents?: number
+  bankDropCents?: number
+  varianceCents?: number
   status: 'open' | 'closed'
   closedAt?: string
 }
@@ -151,9 +169,9 @@ export interface Supplier {
 export interface PurchaseOrderLine {
   itemId: string
   itemName: string
-  qtyOrdered: number
-  qtyReceived: number
-  unitCostExGst: number
+  qtyOrderedMilli: number
+  qtyReceivedMilli: number
+  unitCostExGstCents: number
   taxCodeId: TaxCodeId
 }
 
@@ -164,18 +182,18 @@ export interface PurchaseOrder {
   orderDate: string
   status: 'draft' | 'sent' | 'partial' | 'closed'
   lines: PurchaseOrderLine[]
-  totalExGst: number
+  totalExGstCents: number
 }
 
 export interface SupplierBillLine {
   itemId?: string
   accountId: string
   description: string
-  qty: number
-  unitCostExGst: number
+  qtyMilli: number
+  unitCostExGstCents: number
   taxCodeId: TaxCodeId
-  gstAmount: number
-  lineTotalIncGst: number
+  gstCents: number
+  lineTotalIncGstCents: number
 }
 
 export interface SupplierBill {
@@ -186,9 +204,10 @@ export interface SupplierBill {
   billDate: string
   dueDate: string
   lines: SupplierBillLine[]
-  totalIncGst: number
-  gstTotal: number
-  balanceDue: number
+  totalIncGstCents: number
+  gstTotalCents: number
+  balanceDueCents: number
+  paidDate?: string
   status: 'open' | 'paid'
   journalEntryId: string
 }
@@ -205,12 +224,12 @@ export interface Customer {
 export interface InvoiceLine {
   itemId: string
   description: string
-  qty: number
-  unitPriceIncGst: number
+  qtyMilli: number
+  unitPriceIncGstCents: number
   taxCodeId: TaxCodeId
-  gstAmount: number
-  lineTotalIncGst: number
-  lineCost: number
+  gstCents: number
+  lineTotalIncGstCents: number
+  lineCostCents: number
 }
 
 export interface Invoice {
@@ -221,17 +240,18 @@ export interface Invoice {
   dueDate: string
   isCreditNote: boolean
   lines: InvoiceLine[]
-  totalIncGst: number
-  gstTotal: number
-  balanceDue: number
+  totalIncGstCents: number
+  gstTotalCents: number
+  balanceDueCents: number
+  paidDate?: string
   status: 'open' | 'paid'
   journalEntryId: string
 }
 
 export interface JournalLine {
   accountId: string
-  debit: number
-  credit: number
+  debitCents: number
+  creditCents: number
   taxCodeId?: TaxCodeId
   memo?: string
 }
@@ -240,7 +260,19 @@ export interface JournalEntry {
   id: string
   entryNo: string
   postingDate: string
-  sourceType: 'pos_sale' | 'supplier_bill' | 'bill_payment' | 'invoice' | 'customer_receipt' | 'stocktake' | 'opening' | 'manual'
+  sourceType:
+    | 'pos_sale'
+    | 'pos_refund'
+    | 'shift_close'
+    | 'supplier_bill'
+    | 'bill_payment'
+    | 'invoice'
+    | 'customer_receipt'
+    | 'stocktake'
+    | 'assembly_build'
+    | 'bank_rule'
+    | 'opening'
+    | 'manual'
   sourceId: string
   memo: string
   lines: JournalLine[]
@@ -253,7 +285,7 @@ export interface BankTransaction {
   date: string
   payee: string
   memo: string
-  amount: number // + deposit, - withdrawal
+  amountCents: number // + deposit, - withdrawal
   status: 'unmatched' | 'matched' | 'reconciled'
   matchedSourceType?: string
   matchedSourceId?: string
@@ -261,7 +293,9 @@ export interface BankTransaction {
 
 export interface SimDatabase {
   meta: {
+    version: 2
     mode: 'simulated-firebase'
+    gstBasis: GstBasis
     seededAt: string
     nextReceiptSeq: number
     nextPoSeq: number
