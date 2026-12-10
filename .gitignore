@@ -32,5 +32,10 @@ coverage/
 # Source image dump (copies live in public/images/)
 datadump/
 
+# Accounting & POS raw company files (never commit QBW or exports)
+accouting_and_POS/test data/
+*.QBW
+*.qbw
+
 # Generated thumbnails (rebuilt by npm run generate:images)
 public/images/thumbs/

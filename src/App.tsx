@@ -3,6 +3,14 @@ import { Layout } from './components/layout/Layout'
 
 export const routes: RouteRecord[] = [
   {
+    path: '/pos',
+    lazy: () => import('./pages/PosTerminal'),
+  },
+  {
+    path: '/accounting',
+    lazy: () => import('./pages/AccountingSuite'),
+  },
+  {
     path: '/',
     element: <Layout />,
     entry: 'src/components/layout/Layout.tsx',
