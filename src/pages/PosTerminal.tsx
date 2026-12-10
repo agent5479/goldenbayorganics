@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
+import { CameraScannerModal } from '../components/pos-suite/CameraScannerModal'
 import { DemoLoginGate } from '../components/pos-suite/DemoLoginGate'
 import {
   closeAndReopenShift,
@@ -58,6 +59,8 @@ export function Component() {
 
   const [lastReceipt, setLastReceipt] = useState<PosSale | null>(null)
   const [showShiftModal, setShowShiftModal] = useState(false)
+  const [showCameraModal, setShowCameraModal] = useState(false)
+  const [scanNotice, setScanNotice] = useState<string | null>(null)
   const [countedCash, setCountedCash] = useState('')
   const [selectedCustomerId, setSelectedCustomerId] = useState(db.customers[0]?.id ?? '')
 
@@ -138,14 +141,56 @@ export function Component() {
     })
   }
 
-  const handleItemTrigger = (item: Item) => {
+  const handleItemTrigger = useCallback((item: Item) => {
     if (item.isWeighted || item.itemPrompt) {
       setWeightPrompt({ item, grossKg: '1.00', tareGrams: '0' })
     } else {
       addItemToCart(item, 10000)
     }
     setSearch('')
-  }
+  }, [priceTier])
+
+  const handleBarcodeScan = useCallback(
+    (rawCode: string) => {
+      const code = rawCode.trim()
+      if (!code) return
+      const match = db.items.find((i) => i.barcode === code || i.sku.toLowerCase() === code.toLowerCase())
+      if (match) {
+        handleItemTrigger(match)
+        setScanNotice(`Scanned: ${match.name}`)
+      } else {
+        setScanNotice(`Unknown barcode: ${code}`)
+      }
+      setTimeout(() => setScanNotice(null), 2500)
+    },
+    [db.items, handleItemTrigger],
+  )
+
+  // Global USB / Bluetooth HID barcode scanner listener (works even when search input isn't focused)
+  useEffect(() => {
+    let buffer = ''
+    let lastKeyTime = 0
+    const onHidKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
+      if (e.ctrlKey || e.altKey || e.metaKey) return
+
+      const now = Date.now()
+      if (now - lastKeyTime > 80) buffer = ''
+      lastKeyTime = now
+
+      if (e.key === 'Enter' && buffer.length >= 4) {
+        e.preventDefault()
+        const code = buffer
+        buffer = ''
+        handleBarcodeScan(code)
+      } else if (e.key.length === 1) {
+        buffer += e.key
+      }
+    }
+    window.addEventListener('keydown', onHidKey)
+    return () => window.removeEventListener('keydown', onHidKey)
+  }, [handleBarcodeScan])
 
   const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Enter' && search.trim()) {
@@ -289,16 +334,25 @@ export function Component() {
               </div>
             )}
 
-            <div className="pos-search-box">
+            <div className="pos-search-box" style={{ display: 'flex', gap: '0.4rem' }}>
               <input
                 ref={searchRef}
                 className="pos-search-input"
-                placeholder="Scan barcode or search item (F1)..."
+                placeholder="Scan USB/Bluetooth barcode or search item (F1)..."
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 onKeyDown={handleSearchKeyDown}
                 autoFocus
               />
+              <button
+                type="button"
+                className="pos-btn pos-btn-secondary"
+                style={{ padding: '0 0.75rem', whiteSpace: 'nowrap' }}
+                title="Scan barcode with device camera"
+                onClick={() => setShowCameraModal(true)}
+              >
+                📷 Cam
+              </button>
               {searchResults.length > 0 && (
                 <div className="pos-search-dropdown">
                   {searchResults.map((it) => (
@@ -318,6 +372,12 @@ export function Component() {
                 </div>
               )}
             </div>
+
+            {scanNotice && (
+              <div style={{ background: '#dcfce7', color: '#166534', padding: '0.35rem 0.65rem', borderRadius: '6px', fontSize: '0.8rem', fontWeight: 700 }}>
+                {scanNotice}
+              </div>
+            )}
 
             <div className="pos-cart-list">
               {cart.length === 0 ? (
@@ -783,6 +843,14 @@ export function Component() {
               </div>
             </div>
           </div>
+        )}
+
+        {/* Camera Barcode Scanner Modal */}
+        {showCameraModal && (
+          <CameraScannerModal
+            onDetected={(code) => handleBarcodeScan(code)}
+            onClose={() => setShowCameraModal(false)}
+          />
         )}
 
         {/* Shift Z-Read Modal */}
