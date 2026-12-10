@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { DemoLoginGate } from '../components/pos-suite/DemoLoginGate'
+import { TouchMenuDesigner } from '../components/pos-suite/TouchMenuDesigner'
 import { parseReckonIif, type ParsedIifResult } from '../lib/pos-suite/iif-parser'
 import {
   adjustStock,
@@ -28,7 +29,7 @@ import type { TaxCodeId } from '../lib/pos-suite/types'
 import './PosTerminal.css'
 import './AccountingSuite.css'
 
-type TabId = 'home' | 'customers' | 'suppliers' | 'inventory' | 'banking' | 'accounts'
+type TabId = 'home' | 'customers' | 'suppliers' | 'inventory' | 'banking' | 'accounts' | 'touchmenu'
 
 export function Component() {
   const db = useSimDb()
@@ -127,6 +128,7 @@ export function Component() {
             { id: 'inventory', label: '4. Inventory, BOMs & Import' },
             { id: 'banking', label: '5. Banking & Z-Reads' },
             { id: 'accounts', label: '6. Accounts, GST101A & Reports' },
+            { id: 'touchmenu', label: '7. Touch Menu Tree' },
           ].map((t) => (
             <button
               key={t.id}
@@ -791,6 +793,9 @@ export function Component() {
               </section>
             </>
           )}
+
+          {/* TAB 7: TOUCH MENU TREE DESIGNER */}
+          {tab === 'touchmenu' && <TouchMenuDesigner db={db} />}
         </main>
 
         {/* Account Register Drill-Down Modal */}

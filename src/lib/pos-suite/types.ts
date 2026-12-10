@@ -79,6 +79,7 @@ export interface PosMenuButton {
   row: number
   col: number
   label: string
+  message?: string
   bgColor: string
   textColor: string
   action: 'add_item' | 'open_page'
@@ -89,6 +90,7 @@ export interface PosMenuButton {
 export interface PosMenuPage {
   id: string
   title: string
+  parentPageId?: string
   color: string
   sortOrder: number
 }

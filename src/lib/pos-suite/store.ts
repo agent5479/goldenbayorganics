@@ -7,6 +7,9 @@ import type {
   Invoice,
   JournalEntry,
   JournalLine,
+  PosMenuButton,
+  PosMenuLayout,
+  PosMenuPage,
   PosSale,
   PurchaseOrder,
   SimDatabase,
@@ -140,8 +143,72 @@ export function updateTouchMenuButton(buttonId: string, targetItemId: string, la
     const btn = draft.menuLayout.buttons.find((b) => b.id === buttonId)
     const item = draft.items.find((i) => i.id === targetItemId)
     if (!btn || !item) return
+    btn.action = 'add_item'
     btn.targetItemId = item.id
     btn.label = (label?.trim() || item.name).slice(0, 22)
+  })
+}
+
+export function upsertTouchPage(page: Omit<PosMenuPage, 'sortOrder'> & { sortOrder?: number }): void {
+  updateDb((draft) => {
+    const idx = draft.menuLayout.pages.findIndex((p) => p.id === page.id)
+    if (idx >= 0) {
+      draft.menuLayout.pages[idx] = { ...draft.menuLayout.pages[idx], ...page }
+    } else {
+      draft.menuLayout.pages.push({
+        ...page,
+        sortOrder: page.sortOrder ?? draft.menuLayout.pages.length + 1,
+      })
+    }
+  })
+}
+
+export function deleteTouchPage(pageId: string): void {
+  updateDb((draft) => {
+    draft.menuLayout.pages = draft.menuLayout.pages.filter((p) => p.id !== pageId && p.parentPageId !== pageId)
+    draft.menuLayout.buttons = draft.menuLayout.buttons.filter((b) => b.pageId !== pageId && b.targetPageId !== pageId)
+  })
+}
+
+export function upsertTouchButton(btn: PosMenuButton): void {
+  updateDb((draft) => {
+    const idx = draft.menuLayout.buttons.findIndex((b) => b.id === btn.id)
+    if (idx >= 0) {
+      draft.menuLayout.buttons[idx] = btn
+    } else {
+      draft.menuLayout.buttons.push(btn)
+    }
+  })
+}
+
+export function deleteTouchButton(buttonId: string): void {
+  updateDb((draft) => {
+    draft.menuLayout.buttons = draft.menuLayout.buttons.filter((b) => b.id !== buttonId)
+  })
+}
+
+export function moveTouchButton(buttonId: string, delta: -1 | 1): void {
+  updateDb((draft) => {
+    const btn = draft.menuLayout.buttons.find((b) => b.id === buttonId)
+    if (!btn) return
+    const samePage = draft.menuLayout.buttons.filter((b) => b.pageId === btn.pageId)
+    const pos = samePage.findIndex((b) => b.id === buttonId)
+    const swapPos = pos + delta
+    if (swapPos < 0 || swapPos >= samePage.length) return
+    const other = samePage[swapPos]
+    const idxA = draft.menuLayout.buttons.findIndex((b) => b.id === btn.id)
+    const idxB = draft.menuLayout.buttons.findIndex((b) => b.id === other.id)
+    const temp = draft.menuLayout.buttons[idxA]
+    draft.menuLayout.buttons[idxA] = draft.menuLayout.buttons[idxB]
+    draft.menuLayout.buttons[idxB] = temp
+  })
+}
+
+export function importTouchMenuJson(jsonText: string): void {
+  const parsed = JSON.parse(jsonText) as PosMenuLayout
+  if (!parsed?.pages || !parsed?.buttons) throw new Error('Invalid Touch Menu JSON')
+  updateDb((draft) => {
+    draft.menuLayout = parsed
   })
 }
 

@@ -255,23 +255,36 @@ export function createSeedDatabase(): SimDatabase {
   }
 
   const buttons: PosMenuButton[] = [
-    { id: 'btn-1', pageId: 'page-produce', row: 0, col: 0, label: 'Agria Potatoes', bgColor: '#dcfce7', textColor: '#166534', action: 'add_item', targetItemId: 'demo-agria-potato' },
-    { id: 'btn-2', pageId: 'page-produce', row: 0, col: 1, label: 'Organic Apples', bgColor: '#dcfce7', textColor: '#166534', action: 'add_item', targetItemId: 'demo-organic-apples' },
-    { id: 'btn-3', pageId: 'page-produce', row: 0, col: 2, label: 'Sourdough Loaf', bgColor: '#fef3c7', textColor: '#92400e', action: 'add_item', targetItemId: 'demo-sourdough' },
-    { id: 'btn-4', pageId: 'page-produce', row: 0, col: 3, label: 'Bulk Oats (kg)', bgColor: '#e0f2fe', textColor: '#075985', action: 'add_item', targetItemId: 'demo-bulk-oats' },
-    { id: 'btn-5', pageId: 'page-produce', row: 1, col: 0, label: 'Oats 500g Pack', bgColor: '#ede9fe', textColor: '#5b21b6', action: 'add_item', targetItemId: 'demo-asm-oats-500g' },
-    ...allItems.slice(6, 17).map((it, i) => ({
+    { id: 'btn-1', pageId: 'page-produce', row: 0, col: 0, label: 'Agria Potatoes', message: 'Local • Weigh in kg', bgColor: '#dcfce7', textColor: '#166534', action: 'add_item', targetItemId: 'demo-agria-potato' },
+    { id: 'btn-2', pageId: 'page-produce', row: 0, col: 1, label: 'Organic Apples', message: 'Spray-free • Weigh kg', bgColor: '#dcfce7', textColor: '#166534', action: 'add_item', targetItemId: 'demo-organic-apples' },
+    { id: 'btn-3', pageId: 'page-produce', row: 0, col: 2, label: 'Sourdough Loaf', message: 'Baked fresh daily', bgColor: '#fef3c7', textColor: '#92400e', action: 'add_item', targetItemId: 'demo-sourdough' },
+    { id: 'btn-4', pageId: 'page-produce', row: 0, col: 3, label: 'Bulk Oats (kg)', message: 'Ask for jar tare', bgColor: '#e0f2fe', textColor: '#075985', action: 'add_item', targetItemId: 'demo-bulk-oats' },
+    { id: 'btn-5', pageId: 'page-produce', row: 1, col: 0, label: 'Oats 500g Pack', message: 'Pre-packed kitchen', bgColor: '#ede9fe', textColor: '#5b21b6', action: 'add_item', targetItemId: 'demo-asm-oats-500g' },
+    { id: 'btn-folder-herbs', pageId: 'page-produce', row: 1, col: 1, label: 'Herbs & Greens', message: 'Sub-menu (4 items)', bgColor: '#bbf7d0', textColor: '#14532d', action: 'open_page', targetPageId: 'page-herbs' },
+    ...allItems.slice(6, 16).map((it, i) => ({
       id: `btn-auto-${i}`,
       pageId: 'page-produce',
-      row: Math.floor((i + 5) / 4),
-      col: (i + 5) % 4,
+      row: Math.floor((i + 6) / 4),
+      col: (i + 6) % 4,
       label: it.name.slice(0, 22),
       bgColor: '#f1f5f9',
       textColor: '#1e293b',
       action: 'add_item' as const,
       targetItemId: it.id,
     })),
-    ...allItems.slice(17, 29).map((it, i) => ({
+    ...allItems.slice(16, 20).map((it, i) => ({
+      id: `btn-herbs-${i}`,
+      pageId: 'page-herbs',
+      row: 0,
+      col: i,
+      label: it.name.slice(0, 22),
+      message: 'Fresh bunch / pack',
+      bgColor: '#dcfce7',
+      textColor: '#166534',
+      action: 'add_item' as const,
+      targetItemId: it.id,
+    })),
+    ...allItems.slice(20, 32).map((it, i) => ({
       id: `btn-cat2-${i}`,
       pageId: 'page-groceries',
       row: Math.floor(i / 4),
@@ -282,12 +295,13 @@ export function createSeedDatabase(): SimDatabase {
       action: 'add_item' as const,
       targetItemId: it.id,
     })),
-    ...allItems.slice(29, 41).map((it, i) => ({
+    ...allItems.slice(32, 44).map((it, i) => ({
       id: `btn-cat3-${i}`,
       pageId: 'page-bulk',
       row: Math.floor(i / 4),
       col: i % 4,
       label: it.name.slice(0, 22),
+      message: 'Refill / Bulk',
       bgColor: '#e0f2fe',
       textColor: '#075985',
       action: 'add_item' as const,
@@ -297,10 +311,11 @@ export function createSeedDatabase(): SimDatabase {
 
   const menuLayout: PosMenuLayout = {
     id: 'layout-main',
-    name: 'Main Shop Till (Reckon Touch Import)',
+    name: 'Main Shop Till (Reckon Touch Tree)',
     gridCols: 4,
     pages: [
       { id: 'page-produce', title: 'Produce & Quick', color: '#16a34a', sortOrder: 1 },
+      { id: 'page-herbs', title: 'Herbs & Greens', parentPageId: 'page-produce', color: '#15803d', sortOrder: 1 },
       { id: 'page-groceries', title: 'Shop Groceries', color: '#7c3aed', sortOrder: 2 },
       { id: 'page-bulk', title: 'Bulk & Refill', color: '#0284c7', sortOrder: 3 },
     ],

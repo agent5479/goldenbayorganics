@@ -115,6 +115,16 @@ export function Component() {
     [db.menuLayout.buttons, activePageId],
   )
 
+  const rootPages = useMemo(
+    () => db.menuLayout.pages.filter((p) => !p.parentPageId),
+    [db.menuLayout.pages],
+  )
+
+  const activePage = db.menuLayout.pages.find((p) => p.id === activePageId)
+  const parentPage = activePage?.parentPageId
+    ? db.menuLayout.pages.find((p) => p.id === activePage.parentPageId)
+    : null
+
   const addItemToCart = (item: Item, qtyMilli = 10000, tareGrams?: number) => {
     const unitPriceCents = priceTier === 2 ? item.price2Cents : item.priceIncGstCents
     setCart((prev) => {
@@ -480,21 +490,62 @@ export function Component() {
             )}
 
             <div className="pos-page-tabs">
-              {db.menuLayout.pages.map((p) => (
-                <button
-                  key={p.id}
-                  type="button"
-                  className={`pos-page-tab ${activePageId === p.id ? 'active' : ''}`}
-                  style={{ backgroundColor: p.color }}
-                  onClick={() => setActivePageId(p.id)}
-                >
-                  {p.title}
-                </button>
-              ))}
+              {rootPages.map((p) => {
+                const isSelected = activePageId === p.id || activePage?.parentPageId === p.id
+                return (
+                  <button
+                    key={p.id}
+                    type="button"
+                    className={`pos-page-tab ${isSelected ? 'active' : ''}`}
+                    style={{ backgroundColor: p.color }}
+                    onClick={() => setActivePageId(p.id)}
+                  >
+                    {p.title}
+                  </button>
+                )
+              })}
             </div>
+
+            {parentPage && activePage && (
+              <div className="pos-breadcrumb">
+                <button
+                  type="button"
+                  className="pos-btn pos-btn-secondary"
+                  style={{ padding: '0.2rem 0.55rem', fontSize: '0.76rem' }}
+                  onClick={() => setActivePageId(parentPage.id)}
+                >
+                  ← Back
+                </button>
+                <span>
+                  {parentPage.title} › <strong>{activePage.title}</strong>
+                </span>
+              </div>
+            )}
 
             <div className="pos-touch-grid">
               {pageButtons.map((btn) => {
+                if (btn.action === 'open_page' && btn.targetPageId) {
+                  return (
+                    <button
+                      key={btn.id}
+                      type="button"
+                      className={`pos-touch-btn ${editMenuMode ? 'editing' : ''}`}
+                      style={{ backgroundColor: btn.bgColor, color: btn.textColor, borderWidth: '2px' }}
+                      onClick={() => {
+                        if (!editMenuMode && btn.targetPageId) setActivePageId(btn.targetPageId)
+                      }}
+                    >
+                      <div>
+                        <div className="pos-touch-label">📁 {btn.label}</div>
+                        {btn.message && <div className="pos-touch-msg">{btn.message}</div>}
+                      </div>
+                      <div className="pos-touch-meta">
+                        <span>Open Sub-Menu →</span>
+                      </div>
+                    </button>
+                  )
+                }
+
                 const item = db.items.find((i) => i.id === btn.targetItemId)
                 if (!item) return null
                 const displayPriceCents = priceTier === 2 ? item.price2Cents : item.priceIncGstCents
@@ -513,7 +564,10 @@ export function Component() {
                       }
                     }}
                   >
-                    <span className="pos-touch-label">{btn.label}</span>
+                    <div>
+                      <div className="pos-touch-label">{btn.label}</div>
+                      {btn.message && <div className="pos-touch-msg">{btn.message}</div>}
+                    </div>
                     <div className="pos-touch-meta">
                       <span>{fmtMoney(displayPriceCents)}{item.isWeighted ? '/kg' : ''}</span>
                       <span style={{ opacity: 0.75 }}>QOH: {fmtQty(item.qohMilli)}</span>
