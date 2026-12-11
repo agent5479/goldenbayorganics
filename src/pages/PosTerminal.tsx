@@ -113,17 +113,21 @@ export function Component() {
       .slice(0, 12)
   }, [db.items, search])
 
-  const pageButtons = useMemo(
-    () => db.menuLayout.buttons.filter((b) => b.pageId === activePageId),
-    [db.menuLayout.buttons, activePageId],
-  )
-
   const rootPages = useMemo(
     () => db.menuLayout.pages.filter((p) => !p.parentPageId),
     [db.menuLayout.pages],
   )
 
-  const activePage = db.menuLayout.pages.find((p) => p.id === activePageId)
+  const resolvedPageId = db.menuLayout.pages.some((p) => p.id === activePageId)
+    ? activePageId
+    : (rootPages[0]?.id ?? db.menuLayout.pages[0]?.id ?? '')
+
+  const pageButtons = useMemo(
+    () => db.menuLayout.buttons.filter((b) => b.pageId === resolvedPageId),
+    [db.menuLayout.buttons, resolvedPageId],
+  )
+
+  const activePage = db.menuLayout.pages.find((p) => p.id === resolvedPageId)
   const parentPage = activePage?.parentPageId
     ? db.menuLayout.pages.find((p) => p.id === activePage.parentPageId)
     : null
@@ -551,7 +555,7 @@ export function Component() {
 
             <div className="pos-page-tabs">
               {rootPages.map((p) => {
-                const isSelected = activePageId === p.id || activePage?.parentPageId === p.id
+                const isSelected = resolvedPageId === p.id || activePage?.parentPageId === p.id
                 return (
                   <button
                     key={p.id}

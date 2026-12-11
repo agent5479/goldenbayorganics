@@ -2,11 +2,13 @@ import { useState } from 'react'
 import {
   deleteTouchButton,
   deleteTouchPage,
+  importParsedTkb,
   importTouchMenuJson,
   moveTouchButton,
   upsertTouchButton,
   upsertTouchPage,
 } from '../../lib/pos-suite/store'
+import { parseReckonTkb, type ParsedTkbResult } from '../../lib/pos-suite/tkb-parser'
 import type { PosMenuButton, SimDatabase } from '../../lib/pos-suite/types'
 
 const COLOR_PRESETS = [
@@ -32,16 +34,27 @@ export function TouchMenuDesigner({ db }: { db: SimDatabase }) {
   const [cardPresetIdx, setCardPresetIdx] = useState(0)
   const [editingId, setEditingId] = useState<string | null>(null)
   const [jsonText, setJsonText] = useState('')
+  const [tkbPreview, setTkbPreview] = useState<ParsedTkbResult | null>(null)
 
   const rootPages = db.menuLayout.pages.filter((p) => !p.parentPageId)
-  const pageButtons = db.menuLayout.buttons.filter((b) => b.pageId === selectedPageId)
+  const resolvedPageId = db.menuLayout.pages.some((p) => p.id === selectedPageId)
+    ? selectedPageId
+    : (rootPages[0]?.id ?? db.menuLayout.pages[0]?.id ?? '')
+  const pageButtons = db.menuLayout.buttons.filter((b) => b.pageId === resolvedPageId)
+
+  const handleTkbUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0]
+    if (!file) return
+    const text = await file.text()
+    setTkbPreview(parseReckonTkb(text, db.items))
+  }
 
   const handleSaveCard = () => {
     if (!selectedPageId || !cardLabel.trim()) return
     const preset = COLOR_PRESETS[cardPresetIdx] ?? COLOR_PRESETS[0]
     const btn: PosMenuButton = {
       id: editingId ?? `btn-${Date.now()}`,
-      pageId: selectedPageId,
+      pageId: resolvedPageId,
       row: Math.floor(pageButtons.length / 4),
       col: pageButtons.length % 4,
       label: cardLabel.trim().slice(0, 24),
@@ -60,6 +73,37 @@ export function TouchMenuDesigner({ db }: { db: SimDatabase }) {
 
   return (
     <>
+      <section className="acct-card">
+        <h2>Import Reckon POS Touch Layout (.TKB)</h2>
+        <p style={{ fontSize: '0.85rem', color: '#475569', marginTop: 0 }}>
+          Upload <code>POS1.TKB</code> to automatically import all touch layers, nested sub-menus, VB6 button colors, and Reckon product links.
+        </p>
+        <div className="acct-form-row">
+          <input type="file" accept=".tkb,.TKB" onChange={handleTkbUpload} />
+        </div>
+        {tkbPreview && (
+          <div style={{ background: '#f0fdf4', border: '1px solid #86efac', borderRadius: '8px', padding: '0.75rem', fontSize: '0.85rem' }}>
+            <strong>Parsed .TKB Layout:</strong>{' '}
+            <strong>{tkbPreview.stats.layerCount}</strong> Touch Layers,{' '}
+            <strong>{tkbPreview.stats.folderButtonCount}</strong> Sub-Menu Folder Cards,{' '}
+            <strong>{tkbPreview.stats.productButtonCount}</strong> Product Cards (
+            <strong>{tkbPreview.stats.matchedItemsCount}</strong> matched to catalog items).
+            <button
+              type="button"
+              className="acct-btn green"
+              style={{ marginLeft: '0.75rem' }}
+              onClick={() => {
+                importParsedTkb(tkbPreview)
+                setSelectedPageId(tkbPreview.layout.pages[0]?.id ?? '')
+                setTkbPreview(null)
+              }}
+            >
+              Apply .TKB to POS Till
+            </button>
+          </div>
+        )}
+      </section>
+
       <section className="acct-card">
         <h2>Touch Menu Tree Designer (Desktop Management → Live on POS Till)</h2>
         <p style={{ fontSize: '0.85rem', color: '#475569', marginTop: 0 }}>
@@ -184,7 +228,7 @@ export function TouchMenuDesigner({ db }: { db: SimDatabase }) {
           <div style={{ display: 'grid', gap: '0.85rem' }}>
             <div style={{ border: '1px solid #cbd5e1', borderRadius: '8px', padding: '0.85rem' }}>
               <strong style={{ fontSize: '0.88rem' }}>
-                2. {editingId ? 'Edit Messaged Card' : 'Add Messaged Card'} on "{db.menuLayout.pages.find((p) => p.id === selectedPageId)?.title}"
+                2. {editingId ? 'Edit Messaged Card' : 'Add Messaged Card'} on "{db.menuLayout.pages.find((p) => p.id === resolvedPageId)?.title}"
               </strong>
               <div className="acct-form-row" style={{ marginTop: '0.6rem', marginBottom: 0 }}>
                 <select className="acct-select" value={cardAction} onChange={(e) => setCardAction(e.target.value as 'add_item' | 'open_page')}>
@@ -199,7 +243,7 @@ export function TouchMenuDesigner({ db }: { db: SimDatabase }) {
                   </select>
                 ) : (
                   <select className="acct-select" value={cardTargetPageId} onChange={(e) => setCardTargetPageId(e.target.value)}>
-                    {db.menuLayout.pages.filter((p) => p.id !== selectedPageId).map((p) => (
+                    {db.menuLayout.pages.filter((p) => p.id !== resolvedPageId).map((p) => (
                       <option key={p.id} value={p.id}>Opens: {p.title}</option>
                     ))}
                   </select>

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { ParsedIifResult } from './iif-parser'
 import { createSeedDatabase } from './seed'
+import type { ParsedTkbResult } from './tkb-parser'
 import type {
   BankTransaction,
   GstBasis,
@@ -209,6 +210,12 @@ export function importTouchMenuJson(jsonText: string): void {
   if (!parsed?.pages || !parsed?.buttons) throw new Error('Invalid Touch Menu JSON')
   updateDb((draft) => {
     draft.menuLayout = parsed
+  })
+}
+
+export function importParsedTkb(parsed: ParsedTkbResult): void {
+  updateDb((draft) => {
+    draft.menuLayout = parsed.layout
   })
 }
 
