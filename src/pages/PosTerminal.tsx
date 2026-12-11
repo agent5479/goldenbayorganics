@@ -10,10 +10,9 @@ import {
   refundPosSale,
   resetDemoDatabase,
   swedishRound10Cents,
-  updateTouchMenuButton,
   useSimDb,
 } from '../lib/pos-suite/store'
-import type { Item, PosMenuButton, PosSale } from '../lib/pos-suite/types'
+import type { Item, PosSale } from '../lib/pos-suite/types'
 import './PosTerminal.css'
 
 interface CartLine {
@@ -35,22 +34,21 @@ export function Component() {
   const db = useSimDb()
   const searchRef = useRef<HTMLInputElement>(null)
   const [search, setSearch] = useState('')
+  const [numpadBuf, setNumpadBuf] = useState('')
   const [priceTier, setPriceTier] = useState<1 | 2>(1)
   const [cart, setCart] = useState<CartLine[]>([])
+  const [selectedIdx, setSelectedIdx] = useState<number | null>(null)
   const [parked, setParked] = useState<ParkedCart[]>([])
-  const [activePageId, setActivePageId] = useState(db.menuLayout.pages[0]?.id ?? 'page-produce')
-  const [showNumpad, setShowNumpad] = useState(false)
-  const [editMenuMode, setEditMenuMode] = useState(false)
-  const [editingBtn, setEditingBtn] = useState<PosMenuButton | null>(null)
-  const [editItemId, setEditItemId] = useState('')
+  const [activePageId, setActivePageId] = useState(db.menuLayout.pages[0]?.id ?? 'layer-1')
+  const [applyCardSurcharge, setApplyCardSurcharge] = useState(false)
+  const [receiptOn, setReceiptOn] = useState(true)
 
   const [weightPrompt, setWeightPrompt] = useState<{ item: Item; grossKg: string; tareGrams: string } | null>(null)
   const [splitModal, setSplitModal] = useState(false)
   const [splitCash, setSplitCash] = useState('')
   const [splitEftpos, setSplitEftpos] = useState('')
-  const [splitVoucher, setSplitVoucher] = useState('')
   const [splitAccount, setSplitAccount] = useState('')
-  const [applySurcharge, setApplySurcharge] = useState(false)
+  const [selectedCustomerId, setSelectedCustomerId] = useState(db.customers[0]?.id ?? '')
 
   const [refundModal, setRefundModal] = useState(false)
   const [refundPin, setRefundPin] = useState('')
@@ -58,15 +56,15 @@ export function Component() {
   const [refundReason, setRefundReason] = useState<'restock' | 'wastage'>('restock')
 
   const [lastReceipt, setLastReceipt] = useState<PosSale | null>(null)
+  const [showReceiptModal, setShowReceiptModal] = useState(false)
   const [showShiftModal, setShowShiftModal] = useState(false)
   const [showCameraModal, setShowCameraModal] = useState(false)
   const [scanNotice, setScanNotice] = useState<string | null>(null)
   const [countedCash, setCountedCash] = useState('')
-  const [selectedCustomerId, setSelectedCustomerId] = useState(db.customers[0]?.id ?? '')
 
   const openShift = db.shifts.find((s) => s.status === 'open')
 
-  const cartTotalCents = useMemo(() => {
+  const subtotalCents = useMemo(() => {
     return cart.reduce((s, c) => {
       const gross = Math.round((c.qtyMilli / 10000) * c.unitPriceIncGstCents)
       const disc = c.discountPct ? Math.round((gross * c.discountPct) / 100) : 0
@@ -74,31 +72,23 @@ export function Component() {
     }, 0)
   }, [cart])
 
-  const cashRoundedCents = cartTotalCents > 0 ? swedishRound10Cents(cartTotalCents) : 0
-  const roundingDeltaCents = cashRoundedCents - cartTotalCents
-  const gstIncludedCents = cartTotalCents - Math.round((cartTotalCents * 100) / 115)
+  const surchargeCents = applyCardSurcharge ? Math.round(subtotalCents * 0.03) : 0
+  const totalCents = subtotalCents + surchargeCents
+  const cashRoundedCents = totalCents > 0 ? swedishRound10Cents(totalCents) : 0
+  const gstIncludedCents = totalCents - Math.round((totalCents * 100) / 115)
 
-  // Keyboard F-key shortcuts (F1 search, F4 park, F8 Cash, F9 EFTPOS)
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'F1') {
-        e.preventDefault()
-        searchRef.current?.focus()
-      } else if (e.key === 'F4' && cart.length > 0) {
-        e.preventDefault()
-        setParked((p) => [...p, { id: `park-${Date.now()}`, label: `Cart #${p.length + 1} (${fmtMoney(cartTotalCents)})`, lines: cart }])
-        setCart([])
-      } else if (e.key === 'F8' && cart.length > 0) {
-        e.preventDefault()
-        quickCheckout('cash')
-      } else if (e.key === 'F9' && cart.length > 0) {
-        e.preventDefault()
-        quickCheckout('eftpos')
-      }
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  })
+  const rootPages = useMemo(() => db.menuLayout.pages.filter((p) => !p.parentPageId), [db.menuLayout.pages])
+  const resolvedPageId = db.menuLayout.pages.some((p) => p.id === activePageId)
+    ? activePageId
+    : (rootPages[0]?.id ?? db.menuLayout.pages[0]?.id ?? '')
+  const pageButtons = useMemo(
+    () => db.menuLayout.buttons.filter((b) => b.pageId === resolvedPageId),
+    [db.menuLayout.buttons, resolvedPageId],
+  )
+  const activePage = db.menuLayout.pages.find((p) => p.id === resolvedPageId)
+  const parentPage = activePage?.parentPageId
+    ? db.menuLayout.pages.find((p) => p.id === activePage.parentPageId)
+    : null
 
   const searchResults = useMemo(() => {
     const q = search.trim().toLowerCase()
@@ -113,46 +103,43 @@ export function Component() {
       .slice(0, 12)
   }, [db.items, search])
 
-  const rootPages = useMemo(
-    () => db.menuLayout.pages.filter((p) => !p.parentPageId),
-    [db.menuLayout.pages],
+  const addItemToCart = useCallback(
+    (item: Item, qtyMilli = 10000, tareGrams?: number) => {
+      const unitPriceCents = priceTier === 2 ? item.price2Cents : item.priceIncGstCents
+      setCart((prev) => {
+        const idx = prev.findIndex((c) => c.itemId === item.id && !tareGrams)
+        if (idx >= 0) {
+          const copy = [...prev]
+          copy[idx] = { ...copy[idx], qtyMilli: copy[idx].qtyMilli + qtyMilli }
+          setSelectedIdx(idx)
+          return copy
+        }
+        const next = [
+          ...prev,
+          { itemId: item.id, name: item.name, qtyMilli, unitPriceIncGstCents: unitPriceCents, discountPct: 0, tareGrams },
+        ]
+        setSelectedIdx(next.length - 1)
+        return next
+      })
+    },
+    [priceTier],
   )
 
-  const resolvedPageId = db.menuLayout.pages.some((p) => p.id === activePageId)
-    ? activePageId
-    : (rootPages[0]?.id ?? db.menuLayout.pages[0]?.id ?? '')
-
-  const pageButtons = useMemo(
-    () => db.menuLayout.buttons.filter((b) => b.pageId === resolvedPageId),
-    [db.menuLayout.buttons, resolvedPageId],
-  )
-
-  const activePage = db.menuLayout.pages.find((p) => p.id === resolvedPageId)
-  const parentPage = activePage?.parentPageId
-    ? db.menuLayout.pages.find((p) => p.id === activePage.parentPageId)
-    : null
-
-  const addItemToCart = (item: Item, qtyMilli = 10000, tareGrams?: number) => {
-    const unitPriceCents = priceTier === 2 ? item.price2Cents : item.priceIncGstCents
-    setCart((prev) => {
-      const idx = prev.findIndex((c) => c.itemId === item.id && !tareGrams)
-      if (idx >= 0) {
-        const copy = [...prev]
-        copy[idx] = { ...copy[idx], qtyMilli: copy[idx].qtyMilli + qtyMilli }
-        return copy
+  const handleItemTrigger = useCallback(
+    (item: Item) => {
+      const typedQty = parseFloat(numpadBuf)
+      if (Number.isFinite(typedQty) && typedQty > 0) {
+        addItemToCart(item, Math.round(typedQty * 10000))
+        setNumpadBuf('')
+      } else if (item.isWeighted || item.itemPrompt) {
+        setWeightPrompt({ item, grossKg: '1.00', tareGrams: '0' })
+      } else {
+        addItemToCart(item, 10000)
       }
-      return [...prev, { itemId: item.id, name: item.name, qtyMilli, unitPriceIncGstCents: unitPriceCents, discountPct: 0, tareGrams }]
-    })
-  }
-
-  const handleItemTrigger = useCallback((item: Item) => {
-    if (item.isWeighted || item.itemPrompt) {
-      setWeightPrompt({ item, grossKg: '1.00', tareGrams: '0' })
-    } else {
-      addItemToCart(item, 10000)
-    }
-    setSearch('')
-  }, [priceTier])
+      setSearch('')
+    },
+    [addItemToCart, numpadBuf],
+  )
 
   const handleBarcodeScan = useCallback(
     (rawCode: string) => {
@@ -170,7 +157,6 @@ export function Component() {
     [db.items, handleItemTrigger],
   )
 
-  // Global USB / Bluetooth HID barcode scanner listener (works even when search input isn't focused)
   useEffect(() => {
     let buffer = ''
     let lastKeyTime = 0
@@ -196,15 +182,12 @@ export function Component() {
     return () => window.removeEventListener('keydown', onHidKey)
   }, [handleBarcodeScan])
 
-  const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'Enter' && search.trim()) {
-      const exact = db.items.find((i) => i.barcode === search.trim() || i.sku === search.trim())
-      if (exact) {
-        handleItemTrigger(exact)
-        return
-      }
-      if (searchResults.length > 0) handleItemTrigger(searchResults[0])
-    }
+  const applyNumpadQtyToSelected = () => {
+    const val = parseFloat(numpadBuf)
+    if (!Number.isFinite(val) || val <= 0 || cart.length === 0) return
+    const targetIdx = selectedIdx != null && cart[selectedIdx] ? selectedIdx : cart.length - 1
+    setCart((prev) => prev.map((c, i) => (i === targetIdx ? { ...c, qtyMilli: Math.round(val * 10000) } : c)))
+    setNumpadBuf('')
   }
 
   const quickCheckout = (method: 'cash' | 'eftpos') => {
@@ -213,57 +196,32 @@ export function Component() {
       cart,
       payments: {
         cashTenderedCents: method === 'cash' ? cashRoundedCents : 0,
-        eftposCents: method === 'eftpos' ? cartTotalCents : 0,
+        eftposCents: method === 'eftpos' ? totalCents : 0,
         voucherCents: 0,
         accountCents: 0,
       },
-    })
-    setCart([])
-    setLastReceipt(sale)
-  }
-
-  const openSplitModal = () => {
-    setSplitCash('0')
-    setSplitEftpos((cartTotalCents / 100).toFixed(2))
-    setSplitVoucher('0')
-    setSplitAccount('0')
-    setApplySurcharge(false)
-    setSplitModal(true)
-  }
-
-  const submitSplitTender = () => {
-    const surchargeCents = applySurcharge ? Math.round(cartTotalCents * 0.015) : 0
-    const eftposCents = Math.round((parseFloat(splitEftpos) || 0) * 100)
-    const voucherCents = Math.round((parseFloat(splitVoucher) || 0) * 100)
-    const accountCents = Math.round((parseFloat(splitAccount) || 0) * 100)
-    const cashTenderedCents = Math.round((parseFloat(splitCash) || 0) * 100)
-
-    const sale = completePosSale({
-      cart,
-      payments: { cashTenderedCents, eftposCents, voucherCents, accountCents },
       surchargeCents,
-      customerId: accountCents > 0 ? selectedCustomerId : undefined,
     })
     setCart([])
-    setSplitModal(false)
+    setSelectedIdx(null)
+    setApplyCardSurcharge(false)
     setLastReceipt(sale)
+    if (receiptOn) setShowReceiptModal(true)
   }
 
   return (
-    <DemoLoginGate portalName="Golden Bay Organics — POS Till" defaultUsername="cashier">
+    <DemoLoginGate portalName="Golden Bay Organics — POS Terminal" defaultUsername="cashier">
       <div className="pos-shell">
         <header className="sim-topbar">
           <div className="sim-topbar-brand">
-            <span>Golden Bay Organics — POS Till</span>
+            <span>Point of Sale Terminal — Golden Bay Organics</span>
             <span className="sim-badge">SIMULATED FIREBASE • DEMO DATA</span>
           </div>
           <nav className="sim-nav">
             <Link to="/pos" className="active">POS Till</Link>
             <Link to="/accounting">Accounting Suite</Link>
             <Link to="/">Website</Link>
-            <button type="button" onClick={() => setShowShiftModal(true)}>
-              Z-Read ({fmtMoney(openShift?.expectedCashCents ?? 0)})
-            </button>
+            <button type="button" onClick={() => setShowCameraModal(true)}>📷 Cam Scan</button>
             <button
               type="button"
               className="danger"
@@ -279,97 +237,254 @@ export function Component() {
           </nav>
         </header>
 
-        <main className="pos-grid">
-          {/* LEFT: Cart & Tender */}
-          <section className="pos-panel">
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.4rem', flexWrap: 'wrap' }}>
-              <strong>{openShift?.tillId ?? 'Till 1'}</strong>
-              <div style={{ display: 'flex', gap: '0.3rem' }}>
-                <button
-                  type="button"
-                  className="pos-btn pos-btn-secondary"
-                  style={{ padding: '0.3rem 0.55rem', fontSize: '0.76rem' }}
-                  onClick={() => setPriceTier(priceTier === 1 ? 2 : 1)}
-                >
-                  {priceTier === 1 ? 'Tier: Retail' : 'Tier: Price 2 (-10%)'}
-                </button>
-                <button
-                  type="button"
-                  className="pos-btn pos-btn-secondary"
-                  style={{ padding: '0.3rem 0.55rem', fontSize: '0.76rem' }}
-                  disabled={cart.length === 0}
-                  onClick={() => {
-                    setParked((p) => [...p, { id: `park-${Date.now()}`, label: `Cart #${p.length + 1} (${fmtMoney(cartTotalCents)})`, lines: cart }])
-                    setCart([])
-                  }}
-                >
-                  Park (F4)
-                </button>
-                <button
-                  type="button"
-                  className="pos-btn pos-btn-secondary"
-                  style={{ padding: '0.3rem 0.55rem', fontSize: '0.76rem' }}
-                  onClick={() => setCart([])}
-                >
-                  Clear
-                </button>
-              </div>
+        {/* Top Customer / Total Banner matching example screen.png */}
+        <div className="pos-banner">
+          <div className="pos-banner-status">
+            {cart.length > 0
+              ? numpadBuf
+                ? `ENTRY: ${numpadBuf}`
+                : `SUBTOTAL (${cart.length} ${cart.length === 1 ? 'Item' : 'Items'})`
+              : lastReceipt
+                ? `${lastReceipt.payments.eftposCents > 0 ? 'EFTPOS' : 'CASH'} — ${lastReceipt.receiptNo}`
+                : 'READY'}
+          </div>
+          <div className="pos-banner-amount">
+            {fmtMoney(cart.length > 0 ? totalCents : (lastReceipt?.totalIncGstCents ?? 0))}
+          </div>
+        </div>
+
+        {/* 4-Zone POS Workspace matching example screen.png */}
+        <main className="pos-workspace">
+          {/* ZONE 1: Left Receipt Tape */}
+          <section className="pos-tape-col">
+            <div className="pos-tape-header">
+              <span>{cart.length > 0 ? 'Current Sale' : 'Last Transaction'}</span>
+              <span>{priceTier === 2 ? 'Tier 2 (-10%)' : 'Retail'}</span>
+            </div>
+            <div className="pos-tape-body">
+              {cart.length > 0 ? (
+                <>
+                  {cart.map((line, idx) => {
+                    const gross = Math.round((line.qtyMilli / 10000) * line.unitPriceIncGstCents)
+                    const disc = line.discountPct ? Math.round((gross * line.discountPct) / 100) : 0
+                    return (
+                      <div
+                        key={`${line.itemId}-${idx}`}
+                        className={`pos-tape-line ${selectedIdx === idx ? 'selected' : ''}`}
+                        onClick={() => setSelectedIdx(idx)}
+                      >
+                        <div>
+                          <div>{line.name}</div>
+                          <div style={{ color: '#475569', fontSize: '0.72rem' }}>
+                            {fmtQty(line.qtyMilli)} @ {fmtMoney(line.unitPriceIncGstCents)}
+                            {line.tareGrams ? ` (Tare -${line.tareGrams}g)` : ''}
+                            {line.discountPct ? ` (-${line.discountPct}%)` : ''}
+                          </div>
+                        </div>
+                        <strong>{fmtMoney(gross - disc)} T</strong>
+                      </div>
+                    )
+                  })}
+                  <div style={{ borderTop: '1px dashed #64748b', marginTop: 'auto', paddingTop: '0.4rem' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                      <span>Total Ex Tax</span>
+                      <span>{fmtMoney(totalCents - gstIncludedCents)}</span>
+                    </div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                      <span>Tax (GST 15%)</span>
+                      <span>{fmtMoney(gstIncludedCents)}</span>
+                    </div>
+                    {applyCardSurcharge && (
+                      <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                        <span>3% Surcharge</span>
+                        <span>{fmtMoney(surchargeCents)}</span>
+                      </div>
+                    )}
+                  </div>
+                </>
+              ) : lastReceipt ? (
+                <>
+                  {lastReceipt.lines.map((l, i) => (
+                    <div key={`${l.itemId}-${i}`} className="pos-tape-line">
+                      <div>
+                        <div>{l.name}</div>
+                        <div style={{ color: '#475569', fontSize: '0.72rem' }}>
+                          {fmtQty(l.qtyMilli)} @ {fmtMoney(l.unitPriceIncGstCents)}
+                        </div>
+                      </div>
+                      <span>{fmtMoney(l.lineTotalIncGstCents)} T</span>
+                    </div>
+                  ))}
+                  <div style={{ borderTop: '1px dashed #64748b', marginTop: 'auto', paddingTop: '0.4rem' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                      <span>Total</span>
+                      <strong>{fmtMoney(lastReceipt.totalIncGstCents)}</strong>
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <div style={{ color: '#64748b', textAlign: 'center', marginTop: '2rem' }}>
+                  Scan barcode or tap Touch Grid →
+                </div>
+              )}
+            </div>
+            <div className="pos-tape-footer">
+              <span>Subtotal</span>
+              <span>{fmtMoney(totalCents)}</span>
+            </div>
+          </section>
+
+          {/* ZONE 2: Center-Left Function Keys & Numpad */}
+          <section className="pos-func-col">
+            <div className="pos-func-top">
+              <button type="button" className="pos-key pos-key-eod" onClick={() => setShowShiftModal(true)}>End of Day</button>
+              <button type="button" className="pos-key pos-key-sky" onClick={() => setSplitModal(true)}>Account Payment</button>
+              <button
+                type="button"
+                className="pos-key pos-key-sky"
+                onClick={() => {
+                  if (cart.length === 0) return
+                  setParked((p) => [...p, { id: `park-${Date.now()}`, label: `Hold #${p.length + 1} (${fmtMoney(totalCents)})`, lines: cart }])
+                  setCart([])
+                }}
+              >
+                Hold
+              </button>
+              <button type="button" className="pos-key pos-key-sky" onClick={() => setPriceTier(priceTier === 1 ? 2 : 1)}>Price Override</button>
+              <button type="button" className="pos-key pos-key-blue" onClick={() => setScanNotice('Manager Override Ready')}>Manager Override</button>
+              <button type="button" className="pos-key pos-key-blue" onClick={() => setScanNotice('Cash Drawer Kick Sent')}>No Sale</button>
+
+              <button type="button" className="pos-key pos-key-blue" onClick={() => setSplitModal(true)}>Cust. Account</button>
+              <button type="button" className="pos-key pos-key-blue" onClick={() => setSplitModal(true)}>Charge</button>
+              <button
+                type="button"
+                className="pos-key pos-key-blue"
+                onClick={() => {
+                  if (parked.length === 0) return
+                  const [first, ...rest] = parked
+                  setCart(first.lines)
+                  setParked(rest)
+                }}
+              >
+                Retrieve ({parked.length})
+              </button>
+              <button
+                type="button"
+                className="pos-key pos-key-blue"
+                onClick={() => {
+                  const idx = selectedIdx ?? cart.length - 1
+                  if (idx >= 0 && cart[idx]) {
+                    setCart((p) => p.map((c, i) => (i === idx ? { ...c, discountPct: c.discountPct ? 0 : 10 } : c)))
+                  }
+                }}
+              >
+                % Discount
+              </button>
+              <button type="button" className="pos-key pos-key-blue" onClick={() => setSplitModal(true)}>$ Discount</button>
+              <Link to="/accounting" className="pos-key pos-key-blue" style={{ textDecoration: 'none' }}>Trans History</Link>
             </div>
 
-            {parked.length > 0 && (
-              <div className="pos-park-strip">
-                {parked.map((pk) => (
-                  <button
-                    key={pk.id}
-                    type="button"
-                    className="pos-park-pill"
-                    onClick={() => {
-                      if (cart.length > 0) {
-                        setParked((p) => [...p.filter((x) => x.id !== pk.id), { id: `park-${Date.now()}`, label: `Cart (${fmtMoney(cartTotalCents)})`, lines: cart }])
-                      } else {
-                        setParked((p) => p.filter((x) => x.id !== pk.id))
-                      }
-                      setCart(pk.lines)
-                    }}
-                  >
-                    Resume {pk.label}
+            <div className="pos-func-mid">
+              <div className="pos-func-stack">
+                <button type="button" className="pos-key pos-key-red" style={{ flex: 1 }} onClick={() => { setCart([]); setSelectedIdx(null) }}>Cancel</button>
+                <button type="button" className="pos-key pos-key-gold" style={{ flex: 1 }} onClick={() => { setRefundPin(''); setRefundSaleId(db.sales.find((s) => !s.isRefund)?.id ?? ''); setRefundModal(true) }}>Refund</button>
+                <button
+                  type="button"
+                  className="pos-key pos-key-gold"
+                  style={{ flex: 1 }}
+                  onClick={() => {
+                    const idx = selectedIdx ?? cart.length - 1
+                    if (idx >= 0) setCart((p) => p.filter((_, i) => i !== idx))
+                  }}
+                >
+                  Correct Entry
+                </button>
+                <button type="button" className="pos-key pos-key-gold" style={{ flex: 1 }} onClick={() => setCart((p) => p.slice(0, -1))}>Cancel Last Entry</button>
+                <button type="button" className="pos-key pos-key-gold" onClick={() => setReceiptOn(!receiptOn)}>
+                  Receipt {receiptOn ? 'On' : 'Off'}
+                </button>
+              </div>
+
+              <div className="pos-func-stack">
+                <button type="button" className="pos-key pos-key-green" style={{ flex: 1 }} onClick={() => setNumpadBuf('')}>Clear</button>
+                <button type="button" className="pos-key pos-key-green" style={{ flex: 1 }} onClick={() => setNumpadBuf((s) => s.slice(0, -1))}>Back Space</button>
+                <button type="button" className="pos-key pos-key-green" style={{ flex: 1 }} onClick={applyNumpadQtyToSelected}>Quantity X</button>
+                <button type="button" className="pos-key pos-key-green" style={{ flex: 1 }} onClick={() => searchRef.current?.focus()}>Barcode Number</button>
+                <button
+                  type="button"
+                  className="pos-key pos-key-orange"
+                  onClick={() => {
+                    const idx = selectedIdx ?? cart.length - 1
+                    const target = cart[idx]
+                    const item = target ? db.items.find((i) => i.id === target.itemId) : db.items[0]
+                    if (item) setWeightPrompt({ item, grossKg: '1.00', tareGrams: '250' })
+                  }}
+                >
+                  Preset Tare
+                </button>
+              </div>
+
+              <div className="pos-numpad-grid">
+                {['7', '8', '9', '4', '5', '6', '1', '2', '3'].map((d) => (
+                  <button key={d} type="button" className="pos-key pos-key-num" onClick={() => setNumpadBuf((s) => s + d)}>
+                    {d}
                   </button>
                 ))}
+                <button type="button" className="pos-key pos-key-num" onClick={() => setNumpadBuf((s) => s + '0')}>0</button>
+                <button type="button" className="pos-key pos-key-num" style={{ gridColumn: 'span 2' }} onClick={() => setNumpadBuf((s) => s + '00')}>00</button>
+                <button type="button" className="pos-key pos-key-blue" onClick={() => setNumpadBuf((s) => (s.includes('.') ? s : s + '.'))}>Decimal Point .</button>
+                <button type="button" className="pos-key pos-key-blue" style={{ gridColumn: 'span 2' }} onClick={applyNumpadQtyToSelected}>WEIGHT KG</button>
               </div>
-            )}
+            </div>
+          </section>
 
-            <div className="pos-search-box" style={{ display: 'flex', gap: '0.4rem' }}>
+          {/* ZONE 3: Center-Right Search & Payment Stack */}
+          <section className="pos-pay-col">
+            <button type="button" className="pos-pay-btn pos-key-green" onClick={() => searchRef.current?.focus()}>PRODUCT SEARCH</button>
+            <button
+              type="button"
+              className="pos-pay-btn pos-key-blue"
+              style={{ outline: applyCardSurcharge ? '3px solid #0f172a' : undefined }}
+              onClick={() => setApplyCardSurcharge(!applyCardSurcharge)}
+            >
+              3% Card Surcharge {applyCardSurcharge ? '(ON)' : ''}
+            </button>
+            <button type="button" className="pos-pay-btn" style={{ background: '#fef08a', color: '#0f172a' }} onClick={() => setScanNotice(`Subtotal: ${fmtMoney(totalCents)}`)}>
+              SUB TOTAL
+            </button>
+            <button type="button" className="pos-pay-btn" style={{ background: '#ffffff', color: '#0f172a' }} disabled={cart.length === 0} onClick={() => quickCheckout('eftpos')}>
+              EFTPOS
+            </button>
+            <button type="button" className="pos-pay-btn" style={{ background: '#1e293b', color: '#ffffff', flex: 1 }} disabled={cart.length === 0} onClick={() => quickCheckout('cash')}>
+              CASH
+              {cart.length > 0 && <small style={{ fontSize: '0.72rem' }}>{fmtMoney(cashRoundedCents)}</small>}
+            </button>
+            <button type="button" className="pos-pay-btn pos-key-green" onClick={() => lastReceipt && setShowReceiptModal(true)}>Print Receipt</button>
+          </section>
+
+          {/* ZONE 4: Right Golden-Mustard 4-Col Touch Grid */}
+          <section className="pos-touch-col">
+            <div className="pos-search-bar">
               <input
                 ref={searchRef}
                 className="pos-search-input"
-                placeholder="Scan USB/Bluetooth barcode or search item (F1)..."
+                placeholder="Scan USB/Bluetooth barcode or type product name..."
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                onKeyDown={handleSearchKeyDown}
-                autoFocus
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && search.trim()) {
+                    const exact = db.items.find((i) => i.barcode === search.trim() || i.sku === search.trim())
+                    if (exact) handleItemTrigger(exact)
+                    else if (searchResults.length > 0) handleItemTrigger(searchResults[0])
+                  }
+                }}
               />
-              <button
-                type="button"
-                className="pos-btn pos-btn-secondary"
-                style={{ padding: '0 0.75rem', whiteSpace: 'nowrap' }}
-                title="Scan barcode with device camera"
-                onClick={() => setShowCameraModal(true)}
-              >
-                📷 Cam
-              </button>
+              <button type="button" className="pos-btn pos-btn-secondary" onClick={() => setShowCameraModal(true)}>📷</button>
               {searchResults.length > 0 && (
                 <div className="pos-search-dropdown">
                   {searchResults.map((it) => (
-                    <button
-                      key={it.id}
-                      type="button"
-                      className="pos-search-row"
-                      onClick={() => handleItemTrigger(it)}
-                    >
-                      <span>
-                        <strong>{it.name}</strong>{' '}
-                        <small style={{ color: '#64748b' }}>({it.sku} • QOH {fmtQty(it.qohMilli)})</small>
-                      </span>
+                    <button key={it.id} type="button" className="pos-search-row" onClick={() => handleItemTrigger(it)}>
+                      <span><strong>{it.name}</strong> <small style={{ color: '#64748b' }}>({it.sku} • QOH {fmtQty(it.qohMilli)})</small></span>
                       <strong>{fmtMoney(priceTier === 2 ? it.price2Cents : it.priceIncGstCents)}</strong>
                     </button>
                   ))}
@@ -378,211 +493,17 @@ export function Component() {
             </div>
 
             {scanNotice && (
-              <div style={{ background: '#dcfce7', color: '#166534', padding: '0.35rem 0.65rem', borderRadius: '6px', fontSize: '0.8rem', fontWeight: 700 }}>
+              <div style={{ background: '#dcfce7', color: '#166534', padding: '0.3rem 0.6rem', borderRadius: '4px', fontSize: '0.8rem', fontWeight: 700 }}>
                 {scanNotice}
               </div>
             )}
 
-            <div className="pos-cart-list">
-              {cart.length === 0 ? (
-                <div style={{ textAlign: 'center', color: '#64748b', padding: '2.2rem 1rem', fontSize: '0.88rem' }}>
-                  Tap a Touch Menu button or scan a barcode to start a sale.
-                </div>
-              ) : (
-                cart.map((line, idx) => {
-                  const gross = Math.round((line.qtyMilli / 10000) * line.unitPriceIncGstCents)
-                  const disc = line.discountPct ? Math.round((gross * line.discountPct) / 100) : 0
-                  return (
-                    <div key={`${line.itemId}-${idx}`} className="pos-cart-item">
-                      <div>
-                        <div style={{ fontWeight: 600 }}>{line.name}</div>
-                        <small style={{ color: '#64748b' }}>
-                          {fmtMoney(line.unitPriceIncGstCents)}
-                          {line.tareGrams ? ` • Tare -${line.tareGrams}g` : ''}
-                          {line.discountPct ? ` • -${line.discountPct}%` : ''}
-                        </small>
-                      </div>
-                      <div style={{ display: 'flex', gap: '0.25rem', alignItems: 'center' }}>
-                        <input
-                          type="number"
-                          step="0.05"
-                          min="0.01"
-                          className="pos-qty-input"
-                          value={Number((line.qtyMilli / 10000).toFixed(3))}
-                          onChange={(e) => {
-                            const val = parseFloat(e.target.value)
-                            if (!Number.isFinite(val) || val <= 0) return
-                            setCart((prev) =>
-                              prev.map((c, i) => (i === idx ? { ...c, qtyMilli: Math.round(val * 10000) } : c)),
-                            )
-                          }}
-                        />
-                        <button
-                          type="button"
-                          title="Toggle 10% line discount"
-                          onClick={() =>
-                            setCart((prev) =>
-                              prev.map((c, i) => (i === idx ? { ...c, discountPct: c.discountPct ? 0 : 10 } : c)),
-                            )
-                          }
-                          style={{ fontSize: '0.7rem', padding: '0.2rem 0.35rem', borderRadius: '4px', border: '1px solid #cbd5e1', background: line.discountPct ? '#fef3c7' : '#fff', cursor: 'pointer' }}
-                        >
-                          %
-                        </button>
-                      </div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
-                        <strong>{fmtMoney(gross - disc)}</strong>
-                        <button
-                          type="button"
-                          onClick={() => setCart((prev) => prev.filter((_, i) => i !== idx))}
-                          style={{ border: 'none', background: 'none', color: '#dc2626', cursor: 'pointer', fontWeight: 700 }}
-                        >
-                          ×
-                        </button>
-                      </div>
-                    </div>
-                  )
-                })
-              )}
-            </div>
-
-            <div className="pos-totals">
-              <div className="pos-total-row">
-                <span style={{ color: '#64748b' }}>GST Included (15%)</span>
-                <span>{fmtMoney(gstIncludedCents)}</span>
-              </div>
-              {roundingDeltaCents !== 0 && (
-                <div className="pos-total-row">
-                  <span style={{ color: '#64748b' }}>Cash NZ 10c Rounding</span>
-                  <span>{fmtMoney(roundingDeltaCents)}</span>
-                </div>
-              )}
-              <div className="pos-total-row pos-total-grand">
-                <span>TOTAL</span>
-                <span>{fmtMoney(cartTotalCents)}</span>
-              </div>
-            </div>
-
-            <div className="pos-tender-grid">
-              <button
-                type="button"
-                className="pos-btn pos-btn-cash"
-                disabled={cart.length === 0}
-                onClick={() => quickCheckout('cash')}
-              >
-                CASH {cart.length > 0 ? fmtMoney(cashRoundedCents) : ''} (F8)
-              </button>
-              <button
-                type="button"
-                className="pos-btn pos-btn-eftpos"
-                disabled={cart.length === 0}
-                onClick={() => quickCheckout('eftpos')}
-              >
-                EFTPOS (F9)
-              </button>
-              <button
-                type="button"
-                className="pos-btn pos-btn-account"
-                disabled={cart.length === 0}
-                onClick={openSplitModal}
-              >
-                SPLIT / MORE
-              </button>
-            </div>
-          </section>
-
-          {/* RIGHT: Imported Reckon Touch Menu */}
-          <section className="pos-panel">
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
-              <div>
-                <strong>{db.menuLayout.name}</strong>{' '}
-                <small style={{ color: '#64748b' }}>({db.sales.length} sales today)</small>
-              </div>
-              <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
-                <button
-                  type="button"
-                  className="pos-btn pos-btn-secondary"
-                  style={{ padding: '0.35rem 0.65rem', fontSize: '0.78rem' }}
-                  onClick={() => setShowNumpad(!showNumpad)}
-                >
-                  {showNumpad ? 'Hide Numpad' : 'Touch Numpad'}
-                </button>
-                <button
-                  type="button"
-                  className="pos-btn pos-btn-secondary"
-                  style={{ padding: '0.35rem 0.65rem', fontSize: '0.78rem', background: editMenuMode ? '#dbeafe' : undefined }}
-                  onClick={() => setEditMenuMode(!editMenuMode)}
-                >
-                  {editMenuMode ? 'Done Editing' : 'Edit Menu'}
-                </button>
-                <button
-                  type="button"
-                  className="pos-btn pos-btn-secondary"
-                  style={{ padding: '0.35rem 0.65rem', fontSize: '0.78rem', color: '#991b1b' }}
-                  onClick={() => {
-                    setRefundPin('')
-                    setRefundSaleId(db.sales.find((s) => !s.isRefund)?.id ?? '')
-                    setRefundModal(true)
-                  }}
-                >
-                  Refund
-                </button>
-              </div>
-            </div>
-
-            {showNumpad && (
-              <div className="pos-numpad">
-                {['7', '8', '9', '⌫', '4', '5', '6', 'CLR', '1', '2', '3', 'ENTER', '0', '.', '00', 'F1'].map((k) => (
-                  <button
-                    key={k}
-                    type="button"
-                    onClick={() => {
-                      if (k === 'CLR') setSearch('')
-                      else if (k === '⌫') setSearch((s) => s.slice(0, -1))
-                      else if (k === 'ENTER') {
-                        const exact = db.items.find((i) => i.barcode === search.trim() || i.sku === search.trim())
-                        if (exact) handleItemTrigger(exact)
-                        else if (searchResults.length > 0) handleItemTrigger(searchResults[0])
-                      } else if (k === 'F1') searchRef.current?.focus()
-                      else setSearch((s) => s + k)
-                    }}
-                  >
-                    {k}
-                  </button>
-                ))}
-              </div>
-            )}
-
-            <div className="pos-page-tabs">
-              {rootPages.map((p) => {
-                const isSelected = resolvedPageId === p.id || activePage?.parentPageId === p.id
-                return (
-                  <button
-                    key={p.id}
-                    type="button"
-                    className={`pos-page-tab ${isSelected ? 'active' : ''}`}
-                    style={{ backgroundColor: p.color }}
-                    onClick={() => setActivePageId(p.id)}
-                  >
-                    {p.title}
-                  </button>
-                )
-              })}
-            </div>
-
             {parentPage && activePage && (
               <div className="pos-breadcrumb">
-                <button
-                  type="button"
-                  className="pos-btn pos-btn-secondary"
-                  style={{ padding: '0.2rem 0.55rem', fontSize: '0.76rem' }}
-                  onClick={() => setActivePageId(parentPage.id)}
-                >
-                  ← Back
+                <button type="button" className="pos-btn pos-btn-secondary" style={{ padding: '0.2rem 0.55rem', fontSize: '0.78rem' }} onClick={() => setActivePageId(parentPage.id)}>
+                  ← Back to {parentPage.title}
                 </button>
-                <span>
-                  {parentPage.title} › <strong>{activePage.title}</strong>
-                </span>
+                <span><strong>{activePage.title}</strong></span>
               </div>
             )}
 
@@ -593,19 +514,12 @@ export function Component() {
                     <button
                       key={btn.id}
                       type="button"
-                      className={`pos-touch-btn ${editMenuMode ? 'editing' : ''}`}
-                      style={{ backgroundColor: btn.bgColor, color: btn.textColor, borderWidth: '2px' }}
-                      onClick={() => {
-                        if (!editMenuMode && btn.targetPageId) setActivePageId(btn.targetPageId)
-                      }}
+                      className="pos-touch-btn"
+                      style={{ backgroundColor: btn.bgColor, color: btn.textColor }}
+                      onClick={() => btn.targetPageId && setActivePageId(btn.targetPageId)}
                     >
-                      <div>
-                        <div className="pos-touch-label">📁 {btn.label}</div>
-                        {btn.message && <div className="pos-touch-msg">{btn.message}</div>}
-                      </div>
-                      <div className="pos-touch-meta">
-                        <span>Open Sub-Menu →</span>
-                      </div>
+                      <div className="pos-touch-label">{btn.label}</div>
+                      <div className="pos-touch-meta"><span>Sub-Menu →</span></div>
                     </button>
                   )
                 }
@@ -617,16 +531,9 @@ export function Component() {
                   <button
                     key={btn.id}
                     type="button"
-                    className={`pos-touch-btn ${editMenuMode ? 'editing' : ''}`}
+                    className="pos-touch-btn"
                     style={{ backgroundColor: btn.bgColor, color: btn.textColor }}
-                    onClick={() => {
-                      if (editMenuMode) {
-                        setEditingBtn(btn)
-                        setEditItemId(item.id)
-                      } else {
-                        handleItemTrigger(item)
-                      }
-                    }}
+                    onClick={() => handleItemTrigger(item)}
                   >
                     <div>
                       <div className="pos-touch-label">{btn.label}</div>
@@ -634,7 +541,7 @@ export function Component() {
                     </div>
                     <div className="pos-touch-meta">
                       <span>{fmtMoney(displayPriceCents)}{item.isWeighted ? '/kg' : ''}</span>
-                      <span style={{ opacity: 0.75 }}>QOH: {fmtQty(item.qohMilli)}</span>
+                      <span>{fmtQty(item.qohMilli)}</span>
                     </div>
                   </button>
                 )
@@ -652,37 +559,9 @@ export function Component() {
                 {fmtMoney(priceTier === 2 ? weightPrompt.item.price2Cents : weightPrompt.item.priceIncGstCents)}/kg
               </p>
               <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 600 }}>Gross Weight (kg)</label>
-              <input
-                type="number"
-                step="0.01"
-                className="pos-search-input"
-                value={weightPrompt.grossKg}
-                onChange={(e) => setWeightPrompt({ ...weightPrompt, grossKg: e.target.value })}
-                autoFocus
-              />
-              <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 600, marginTop: '0.65rem' }}>
-                Customer Jar Tare (grams, optional)
-              </label>
-              <input
-                type="number"
-                step="10"
-                className="pos-search-input"
-                value={weightPrompt.tareGrams}
-                onChange={(e) => setWeightPrompt({ ...weightPrompt, tareGrams: e.target.value })}
-              />
-              <div style={{ display: 'flex', gap: '0.4rem', marginTop: '0.6rem', flexWrap: 'wrap' }}>
-                {['0', '150', '350', '500'].map((t) => (
-                  <button
-                    key={t}
-                    type="button"
-                    className="pos-btn pos-btn-secondary"
-                    style={{ padding: '0.35rem 0.65rem', fontSize: '0.78rem' }}
-                    onClick={() => setWeightPrompt({ ...weightPrompt, tareGrams: t })}
-                  >
-                    Tare {t}g
-                  </button>
-                ))}
-              </div>
+              <input type="number" step="0.01" className="pos-search-input" style={{ width: '100%' }} value={weightPrompt.grossKg} onChange={(e) => setWeightPrompt({ ...weightPrompt, grossKg: e.target.value })} autoFocus />
+              <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 600, marginTop: '0.6rem' }}>Preset Jar Tare (grams)</label>
+              <input type="number" step="10" className="pos-search-input" style={{ width: '100%' }} value={weightPrompt.tareGrams} onChange={(e) => setWeightPrompt({ ...weightPrompt, tareGrams: e.target.value })} />
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem', marginTop: '1rem' }}>
                 <button type="button" className="pos-btn pos-btn-secondary" onClick={() => setWeightPrompt(null)}>Cancel</button>
                 <button
@@ -692,11 +571,7 @@ export function Component() {
                     const gross = parseFloat(weightPrompt.grossKg) || 0
                     const tareKg = (parseFloat(weightPrompt.tareGrams) || 0) / 1000
                     const netKg = Math.max(0.01, gross - tareKg)
-                    addItemToCart(
-                      weightPrompt.item,
-                      Math.round(netKg * 10000),
-                      tareKg > 0 ? Math.round(tareKg * 1000) : undefined,
-                    )
+                    addItemToCart(weightPrompt.item, Math.round(netKg * 10000), tareKg > 0 ? Math.round(tareKg * 1000) : undefined)
                     setWeightPrompt(null)
                   }}
                 >
@@ -707,43 +582,43 @@ export function Component() {
           </div>
         )}
 
-        {/* Split Tender / Voucher / Account Modal */}
+        {/* Split Tender / Customer Account Modal */}
         {splitModal && (
           <div className="pos-modal-backdrop" onClick={() => setSplitModal(false)}>
             <div className="pos-modal" onClick={(e) => e.stopPropagation()}>
-              <h3 style={{ marginTop: 0 }}>Split Tender — Total {fmtMoney(cartTotalCents)}</h3>
-              <div style={{ display: 'grid', gap: '0.55rem' }}>
-                <div>
-                  <label style={{ fontSize: '0.8rem', fontWeight: 600 }}>EFTPOS ($)</label>
-                  <input type="number" step="0.01" className="pos-search-input" value={splitEftpos} onChange={(e) => setSplitEftpos(e.target.value)} />
-                </div>
-                <div>
-                  <label style={{ fontSize: '0.8rem', fontWeight: 600 }}>Cash Tendered ($)</label>
-                  <input type="number" step="0.10" className="pos-search-input" value={splitCash} onChange={(e) => setSplitCash(e.target.value)} />
-                </div>
-                <div>
-                  <label style={{ fontSize: '0.8rem', fontWeight: 600 }}>Gift Voucher ($)</label>
-                  <input type="number" step="0.01" className="pos-search-input" value={splitVoucher} onChange={(e) => setSplitVoucher(e.target.value)} />
-                </div>
-                <div>
-                  <label style={{ fontSize: '0.8rem', fontWeight: 600 }}>On Account ($)</label>
-                  <input type="number" step="0.01" className="pos-search-input" value={splitAccount} onChange={(e) => setSplitAccount(e.target.value)} />
-                  <select
-                    value={selectedCustomerId}
-                    onChange={(e) => setSelectedCustomerId(e.target.value)}
-                    style={{ width: '100%', marginTop: '0.3rem', padding: '0.4rem', borderRadius: '6px', border: '1px solid #cbd5e1' }}
-                  >
-                    {db.customers.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
-                  </select>
-                </div>
-                <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.85rem' }}>
-                  <input type="checkbox" checked={applySurcharge} onChange={(e) => setApplySurcharge(e.target.checked)} />
-                  Add 1.5% Credit Card Surcharge ({fmtMoney(Math.round(cartTotalCents * 0.015))})
-                </label>
+              <h3 style={{ marginTop: 0 }}>Split Tender / Account — {fmtMoney(totalCents)}</h3>
+              <div style={{ display: 'grid', gap: '0.5rem' }}>
+                <input type="number" step="0.01" className="pos-search-input" placeholder="EFTPOS ($)" value={splitEftpos} onChange={(e) => setSplitEftpos(e.target.value)} />
+                <input type="number" step="0.10" className="pos-search-input" placeholder="Cash ($)" value={splitCash} onChange={(e) => setSplitCash(e.target.value)} />
+                <input type="number" step="0.01" className="pos-search-input" placeholder="On Account ($)" value={splitAccount} onChange={(e) => setSplitAccount(e.target.value)} />
+                <select value={selectedCustomerId} onChange={(e) => setSelectedCustomerId(e.target.value)} style={{ padding: '0.45rem', borderRadius: '6px', border: '1px solid #cbd5e1' }}>
+                  {db.customers.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                </select>
               </div>
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem', marginTop: '1rem' }}>
                 <button type="button" className="pos-btn pos-btn-secondary" onClick={() => setSplitModal(false)}>Cancel</button>
-                <button type="button" className="pos-btn pos-btn-cash" onClick={submitSplitTender}>Complete Split Sale</button>
+                <button
+                  type="button"
+                  className="pos-btn pos-btn-cash"
+                  disabled={cart.length === 0}
+                  onClick={() => {
+                    const eft = Math.round((parseFloat(splitEftpos) || 0) * 100)
+                    const cash = Math.round((parseFloat(splitCash) || 0) * 100)
+                    const acct = Math.round((parseFloat(splitAccount) || 0) * 100)
+                    const sale = completePosSale({
+                      cart,
+                      payments: { cashTenderedCents: cash, eftposCents: eft, voucherCents: 0, accountCents: acct },
+                      surchargeCents,
+                      customerId: acct > 0 ? selectedCustomerId : undefined,
+                    })
+                    setCart([])
+                    setSplitModal(false)
+                    setLastReceipt(sale)
+                    if (receiptOn) setShowReceiptModal(true)
+                  }}
+                >
+                  Complete Sale
+                </button>
               </div>
             </div>
           </div>
@@ -755,21 +630,13 @@ export function Component() {
             <div className="pos-modal" onClick={(e) => e.stopPropagation()}>
               <h3 style={{ marginTop: 0 }}>Process Refund</h3>
               <label style={{ fontSize: '0.8rem', fontWeight: 600 }}>Manager PIN (demo: 1234)</label>
-              <input type="password" className="pos-search-input" value={refundPin} onChange={(e) => setRefundPin(e.target.value)} />
-              <label style={{ fontSize: '0.8rem', fontWeight: 600, display: 'block', marginTop: '0.6rem' }}>Receipt to Refund</label>
-              <select
-                className="pos-search-input"
-                value={refundSaleId}
-                onChange={(e) => setRefundSaleId(e.target.value)}
-              >
-                {db.sales.filter((s) => !s.isRefund).map((s) => (
-                  <option key={s.id} value={s.id}>{s.receiptNo} — {fmtMoney(s.totalIncGstCents)}</option>
-                ))}
+              <input type="password" className="pos-search-input" style={{ width: '100%' }} value={refundPin} onChange={(e) => setRefundPin(e.target.value)} />
+              <select className="pos-search-input" style={{ width: '100%', marginTop: '0.5rem' }} value={refundSaleId} onChange={(e) => setRefundSaleId(e.target.value)}>
+                {db.sales.filter((s) => !s.isRefund).map((s) => <option key={s.id} value={s.id}>{s.receiptNo} — {fmtMoney(s.totalIncGstCents)}</option>)}
               </select>
-              <label style={{ fontSize: '0.8rem', fontWeight: 600, display: 'block', marginTop: '0.6rem' }}>Stock Handling</label>
-              <select className="pos-search-input" value={refundReason} onChange={(e) => setRefundReason(e.target.value as 'restock' | 'wastage')}>
-                <option value="restock">Restock to Shelf (Reverses COGS)</option>
-                <option value="wastage">Spoiled / Damaged (Routes to Wastage)</option>
+              <select className="pos-search-input" style={{ width: '100%', marginTop: '0.5rem' }} value={refundReason} onChange={(e) => setRefundReason(e.target.value as 'restock' | 'wastage')}>
+                <option value="restock">Restock to Shelf</option>
+                <option value="wastage">Spoiled / Wastage</option>
               </select>
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem', marginTop: '1rem' }}>
                 <button type="button" className="pos-btn pos-btn-secondary" onClick={() => setRefundModal(false)}>Cancel</button>
@@ -781,6 +648,7 @@ export function Component() {
                     const rf = refundPosSale(refundSaleId, refundReason)
                     setRefundModal(false)
                     setLastReceipt(rf)
+                    setShowReceiptModal(true)
                   }}
                 >
                   Confirm Refund
@@ -790,93 +658,47 @@ export function Component() {
           </div>
         )}
 
-        {/* Touch Button Editor Modal */}
-        {editingBtn && (
-          <div className="pos-modal-backdrop" onClick={() => setEditingBtn(null)}>
-            <div className="pos-modal" onClick={(e) => e.stopPropagation()}>
-              <h3 style={{ marginTop: 0 }}>Assign Touch Button</h3>
-              <select className="pos-search-input" value={editItemId} onChange={(e) => setEditItemId(e.target.value)}>
-                {db.items.slice(0, 80).map((it) => (
-                  <option key={it.id} value={it.id}>{it.name} ({fmtMoney(it.priceIncGstCents)})</option>
-                ))}
-              </select>
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem', marginTop: '1rem' }}>
-                <button type="button" className="pos-btn pos-btn-secondary" onClick={() => setEditingBtn(null)}>Cancel</button>
-                <button
-                  type="button"
-                  className="pos-btn pos-btn-eftpos"
-                  onClick={() => {
-                    updateTouchMenuButton(editingBtn.id, editItemId)
-                    setEditingBtn(null)
-                  }}
-                >
-                  Save Button
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
         {/* Receipt Preview Modal */}
-        {lastReceipt && (
-          <div className="pos-modal-backdrop" onClick={() => setLastReceipt(null)}>
+        {showReceiptModal && lastReceipt && (
+          <div className="pos-modal-backdrop" onClick={() => setShowReceiptModal(false)}>
             <div className="pos-modal" onClick={(e) => e.stopPropagation()}>
-              <h3 style={{ marginTop: 0 }}>
-                {lastReceipt.isRefund ? 'Refund Issued' : 'Sale Completed'} — {lastReceipt.receiptNo}
-              </h3>
-              <p style={{ fontSize: '0.82rem', color: '#475569' }}>
-                Posted to inventory &amp; double-entry ledger ({lastReceipt.journalEntryId}).
-              </p>
+              <h3 style={{ marginTop: 0 }}>{lastReceipt.isRefund ? 'Refund' : 'Receipt'} — {lastReceipt.receiptNo}</h3>
               <div style={{ borderTop: '1px dashed #94a3b8', borderBottom: '1px dashed #94a3b8', padding: '0.6rem 0', fontSize: '0.85rem' }}>
                 {lastReceipt.lines.map((l, i) => (
-                  <div key={`${l.itemId}-${i}`} style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '0.25rem' }}>
+                  <div key={`${l.itemId}-${i}`} style={{ display: 'flex', justifyContent: 'space-between' }}>
                     <span>{fmtQty(l.qtyMilli)} × {l.name}</span>
                     <span>{fmtMoney(l.lineTotalIncGstCents)}</span>
                   </div>
                 ))}
               </div>
               <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 800, marginTop: '0.6rem' }}>
-                <span>Total (inc GST {fmtMoney(lastReceipt.gstTotalCents)})</span>
+                <span>Total (GST {fmtMoney(lastReceipt.gstTotalCents)})</span>
                 <span>{fmtMoney(lastReceipt.totalIncGstCents)}</span>
               </div>
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem', marginTop: '1rem' }}>
-                <Link to="/accounting" className="pos-btn pos-btn-eftpos" style={{ textDecoration: 'none', padding: '0.6rem 0.9rem' }}>
-                  View in Accounting →
-                </Link>
-                <button type="button" className="pos-btn pos-btn-secondary" onClick={() => setLastReceipt(null)}>Done</button>
+                <Link to="/accounting" className="pos-btn pos-btn-eftpos" style={{ textDecoration: 'none' }}>View in Accounting →</Link>
+                <button type="button" className="pos-btn pos-btn-secondary" onClick={() => setShowReceiptModal(false)}>Done</button>
               </div>
             </div>
           </div>
         )}
 
-        {/* Camera Barcode Scanner Modal */}
         {showCameraModal && (
-          <CameraScannerModal
-            onDetected={(code) => handleBarcodeScan(code)}
-            onClose={() => setShowCameraModal(false)}
-          />
+          <CameraScannerModal onDetected={(code) => handleBarcodeScan(code)} onClose={() => setShowCameraModal(false)} />
         )}
 
         {/* Shift Z-Read Modal */}
         {showShiftModal && openShift && (
           <div className="pos-modal-backdrop" onClick={() => setShowShiftModal(false)}>
             <div className="pos-modal" onClick={(e) => e.stopPropagation()}>
-              <h3 style={{ marginTop: 0 }}>Shift Z-Read — {openShift.tillId}</h3>
+              <h3 style={{ marginTop: 0 }}>End of Day Z-Read — {openShift.tillId}</h3>
               <div style={{ display: 'grid', gap: '0.35rem', fontSize: '0.88rem', marginBottom: '0.85rem' }}>
                 <div>Opening Float: <strong>{fmtMoney(openShift.openingFloatCents)}</strong></div>
-                <div>Cash Sales (Net of Rounding): <strong>{fmtMoney(openShift.cashSalesCents)}</strong></div>
-                <div>EFTPOS Batch (Undeposited): <strong>{fmtMoney(openShift.eftposSalesCents)}</strong></div>
-                <div>Vouchers Redeemed: <strong>{fmtMoney(openShift.voucherSalesCents)}</strong></div>
-                <div>Expected Cash in Drawer: <strong>{fmtMoney(openShift.expectedCashCents)}</strong></div>
+                <div>Cash Sales: <strong>{fmtMoney(openShift.cashSalesCents)}</strong></div>
+                <div>EFTPOS Batch: <strong>{fmtMoney(openShift.eftposSalesCents)}</strong></div>
+                <div>Expected Cash: <strong>{fmtMoney(openShift.expectedCashCents)}</strong></div>
               </div>
-              <input
-                type="number"
-                step="0.10"
-                className="pos-search-input"
-                placeholder="Blind counted cash ($) to close & batch deposits..."
-                value={countedCash}
-                onChange={(e) => setCountedCash(e.target.value)}
-              />
+              <input type="number" step="0.10" className="pos-search-input" style={{ width: '100%' }} placeholder="Counted cash ($)..." value={countedCash} onChange={(e) => setCountedCash(e.target.value)} />
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem', marginTop: '1rem' }}>
                 <button type="button" className="pos-btn pos-btn-secondary" onClick={() => setShowShiftModal(false)}>Close</button>
                 <button
@@ -891,7 +713,7 @@ export function Component() {
                     }
                   }}
                 >
-                  Close Shift &amp; Create Bank Batches
+                  Close Shift &amp; Batch Deposits
                 </button>
               </div>
             </div>
