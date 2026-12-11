@@ -18,7 +18,7 @@ import type {
   TaxCodeId,
 } from './types'
 
-const STORAGE_KEY = 'gbo_phase3_firebase_sim_v2'
+const STORAGE_KEY = 'gbo_phase3_firebase_sim_v3'
 
 export const fmtMoney = (cents: number) => {
   const sign = cents < 0 ? '-' : ''
