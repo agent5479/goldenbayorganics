@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { DemoLoginGate } from '../components/pos-suite/DemoLoginGate'
+import { PosErrorBoundary } from '../components/pos-suite/PosErrorBoundary'
 import { TouchMenuDesigner } from '../components/pos-suite/TouchMenuDesigner'
 import { parseReckonIif, type ParsedIifResult } from '../lib/pos-suite/iif-parser'
 import {
@@ -22,6 +23,7 @@ import {
   receiveCustomerPayment,
   receivePurchaseOrderAsBill,
   resetDemoDatabase,
+  resolveBugReport,
   setGstBasis,
   useSimDb,
 } from '../lib/pos-suite/store'
@@ -37,6 +39,7 @@ export function Component() {
   const [itemFilter, setItemFilter] = useState('')
   const [stocktakeDraft, setStocktakeDraft] = useState<Record<string, string>>({})
   const [drillAccountId, setDrillAccountId] = useState<string | null>(null)
+  const [showBugModal, setShowBugModal] = useState(false)
 
   // IIF Import Wizard state
   const [iifPreview, setIifPreview] = useState<ParsedIifResult | null>(null)
@@ -102,23 +105,29 @@ export function Component() {
     setIifPreview(parseReckonIif(text))
   }
 
+  const openBugsCount = (db.bugReports ?? []).filter((b) => b.status === 'open').length
+
   return (
-    <DemoLoginGate portalName="Golden Bay Organics — Modernised Reckon Suite" defaultUsername="manager">
-      <div className="acct-shell">
-        <header className="sim-topbar">
-          <div className="sim-topbar-brand">
-            <span>Golden Bay Organics — Modernised Reckon Suite</span>
-            <span className="sim-badge">SIMULATED FIREBASE • DEMO DATA</span>
-          </div>
-          <nav className="sim-nav">
-            <Link to="/pos">POS Till</Link>
-            <Link to="/accounting" className="active">Accounting Suite</Link>
-            <Link to="/">Website</Link>
-            <button type="button" className="danger" onClick={() => resetDemoDatabase()}>
-              Reset Demo
-            </button>
-          </nav>
-        </header>
+    <PosErrorBoundary>
+      <DemoLoginGate portalName="Golden Bay Organics — Modernised Reckon Suite" defaultUsername="manager">
+        <div className="acct-shell">
+          <header className="sim-topbar">
+            <div className="sim-topbar-brand">
+              <span>Golden Bay Organics — Modernised Reckon Suite</span>
+              <span className="sim-badge">SIMULATED FIREBASE • DEMO DATA</span>
+            </div>
+            <nav className="sim-nav">
+              <Link to="/pos">POS Till</Link>
+              <Link to="/accounting" className="active">Accounting Suite</Link>
+              <Link to="/">Website</Link>
+              <button type="button" onClick={() => setShowBugModal(true)}>
+                Bug Log ({openBugsCount})
+              </button>
+              <button type="button" className="danger" onClick={() => resetDemoDatabase()}>
+                Reset Demo
+              </button>
+            </nav>
+          </header>
 
         <nav className="acct-tabs">
           {[
@@ -832,7 +841,58 @@ export function Component() {
             </div>
           </div>
         )}
+        {/* Bug Reports Modal (Auto-Logged for Agent Autofix) */}
+        {showBugModal && (
+          <div className="pos-modal-backdrop" onClick={() => setShowBugModal(false)}>
+            <div className="pos-modal" style={{ maxWidth: '760px' }} onClick={(e) => e.stopPropagation()}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem' }}>
+                <h3 style={{ margin: 0 }}>Auto-Logged Bug Reports (bug_reports)</h3>
+                <button
+                  type="button"
+                  className="acct-btn secondary"
+                  onClick={() => navigator.clipboard?.writeText(JSON.stringify(db.bugReports ?? [], null, 2))}
+                >
+                  Copy JSON for Agent
+                </button>
+              </div>
+              <div className="acct-table-wrap" style={{ maxHeight: '380px', overflowY: 'auto' }}>
+                <table className="acct-table">
+                  <thead>
+                    <tr><th>Time</th><th>Route</th><th>Source</th><th>Message</th><th>Status</th><th>Action</th></tr>
+                  </thead>
+                  <tbody>
+                    {(db.bugReports ?? []).length === 0 ? (
+                      <tr><td colSpan={6} style={{ color: '#64748b' }}>No errors logged yet.</td></tr>
+                    ) : (
+                      (db.bugReports ?? []).map((b) => (
+                        <tr key={b.id}>
+                          <td>{b.timestamp.slice(11, 19)}</td>
+                          <td><code>{b.route}</code></td>
+                          <td>{b.source}</td>
+                          <td>
+                            <strong>{b.message}</strong>
+                            {b.stack && <div style={{ fontSize: '0.7rem', color: '#64748b', maxWidth: '300px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{b.stack}</div>}
+                          </td>
+                          <td><span className={`acct-badge ${b.status === 'resolved' ? 'paid' : 'open'}`}>{b.status}</span></td>
+                          <td>
+                            <button type="button" className="acct-btn secondary" onClick={() => resolveBugReport(b.id)}>
+                              {b.status === 'open' ? 'Resolve' : 'Reopen'}
+                            </button>
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '1rem' }}>
+                <button type="button" className="acct-btn secondary" onClick={() => setShowBugModal(false)}>Close</button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </DemoLoginGate>
+    </PosErrorBoundary>
   )
 }

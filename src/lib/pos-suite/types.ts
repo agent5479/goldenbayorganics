@@ -293,6 +293,18 @@ export interface BankTransaction {
   matchedSourceId?: string
 }
 
+export interface BugReport {
+  id: string
+  timestamp: string
+  route: string
+  user: string
+  message: string
+  stack?: string
+  componentStack?: string
+  source: 'react-boundary' | 'window-error' | 'unhandled-rejection'
+  status: 'open' | 'resolved'
+}
+
 export interface SimDatabase {
   meta: {
     version: 2
@@ -319,4 +331,5 @@ export interface SimDatabase {
   invoices: Invoice[]
   journalEntries: JournalEntry[]
   bankTransactions: BankTransaction[]
+  bugReports?: BugReport[]
 }

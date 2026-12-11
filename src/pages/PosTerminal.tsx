@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { CameraScannerModal } from '../components/pos-suite/CameraScannerModal'
 import { DemoLoginGate } from '../components/pos-suite/DemoLoginGate'
+import { PosErrorBoundary } from '../components/pos-suite/PosErrorBoundary'
 import {
   closeAndReopenShift,
   completePosSale,
@@ -210,7 +211,8 @@ export function Component() {
   }
 
   return (
-    <DemoLoginGate portalName="Golden Bay Organics — POS Terminal" defaultUsername="cashier">
+    <PosErrorBoundary>
+      <DemoLoginGate portalName="Golden Bay Organics — POS Terminal" defaultUsername="cashier">
       <div className="pos-shell">
         <header className="sim-topbar">
           <div className="sim-topbar-brand">
@@ -721,5 +723,6 @@ export function Component() {
         )}
       </div>
     </DemoLoginGate>
+    </PosErrorBoundary>
   )
 }

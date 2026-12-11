@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
 
 const SESSION_KEY = 'gbo_demo_portal_user'
@@ -18,13 +18,15 @@ export function DemoLoginGate({
   defaultUsername: string
   children: ReactNode
 }) {
-  const [user, setUser] = useState<string | null>(() => {
-    if (typeof window === 'undefined') return null
-    return window.sessionStorage.getItem(SESSION_KEY)
-  })
+  const [user, setUser] = useState<string | null>(null)
   const [username, setUsername] = useState(defaultUsername)
   const [password, setPassword] = useState('demo123')
   const [error, setError] = useState('')
+
+  useEffect(() => {
+    const saved = window.sessionStorage.getItem(SESSION_KEY)
+    if (saved) setUser(saved)
+  }, [])
 
   if (user) {
     return <>{children}</>

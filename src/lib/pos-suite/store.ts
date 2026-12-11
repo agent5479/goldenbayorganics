@@ -4,6 +4,7 @@ import { createSeedDatabase } from './seed'
 import type { ParsedTkbResult } from './tkb-parser'
 import type {
   BankTransaction,
+  BugReport,
   GstBasis,
   Invoice,
   JournalEntry,
@@ -86,8 +87,44 @@ export function resetDemoDatabase(): SimDatabase {
   return fresh
 }
 
+export function logBugReport(params: {
+  message: string
+  stack?: string
+  componentStack?: string
+  source: BugReport['source']
+}): void {
+  try {
+    updateDb((draft) => {
+      const list = draft.bugReports ?? []
+      list.unshift({
+        id: `bug-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        timestamp: new Date().toISOString(),
+        route: typeof window !== 'undefined' ? window.location.pathname : '',
+        user:
+          (typeof window !== 'undefined' && window.sessionStorage.getItem('gbo_demo_portal_user')) ||
+          'anonymous',
+        message: params.message,
+        stack: params.stack?.slice(0, 2000),
+        componentStack: params.componentStack?.slice(0, 1500),
+        source: params.source,
+        status: 'open',
+      })
+      draft.bugReports = list.slice(0, 100)
+    })
+  } catch {
+    // never throw inside bug logger
+  }
+}
+
+export function resolveBugReport(bugId: string): void {
+  updateDb((draft) => {
+    const bug = draft.bugReports?.find((b) => b.id === bugId)
+    if (bug) bug.status = bug.status === 'open' ? 'resolved' : 'open'
+  })
+}
+
 export function useSimDb(): SimDatabase {
-  const [db, setDb] = useState<SimDatabase>(() => loadDb())
+  const [db, setDb] = useState<SimDatabase>(() => createSeedDatabase())
   useEffect(() => {
     setDb(loadDb())
     listeners.add(setDb)
